@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import pytest_asyncio
 from haystack import Document, Pipeline
 
 from mini_rag.errors import DimensionMismatchError, IndexAndChunksNotSyncError, StaleIndexError
@@ -15,8 +16,10 @@ from mini_rag.models import Chunk, EmbeddingManifest
 from mini_rag.storage import save_index
 
 
-@pytest.fixture(autouse=True)
-def offline(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest_asyncio.fixture(autouse=True)
+async def offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Install after pytest creates the loop: Windows uses a loopback socketpair
+    # to initialize its event loop. The component itself still cannot connect.
     monkeypatch.setenv("HAYSTACK_TELEMETRY_ENABLED", "false")
     monkeypatch.setenv("DD_TRACE_ENABLED", "false")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

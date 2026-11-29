@@ -1,8 +1,53 @@
 import re
 from collections.abc import Sequence
+from pathlib import Path
 
-from haystack import Pipeline, component
+from haystack import Document, Pipeline, component
 from rich_struct import print_obj
+
+from mini_rag.storage import load_index_async
+
+
+@component
+class IndexLoader:
+    """Loads index chunks into haystack Documents"""
+
+    def __init__(self, index_dir: Path, chunks_path: Path | None = None):
+        self._index_dir = index_dir
+        self._chunks_path = chunks_path
+
+    @component.output_types(documents=list[Document])
+    def run(self) -> dict[str, list[Document]]:
+        raise NotImplementedError(
+            "IndexLoader supports async execution only; use Pipeline.run_async()."
+        )
+
+    @component.output_types(documents=list[Document])
+    async def run_async(self) -> dict[str, list[Document]]:
+        loaded_index = await load_index_async(self._index_dir, self._chunks_path)
+
+        documents: list[Document] = []
+        for chunk, row in zip(loaded_index.chunks, loaded_index.embeddings_matrix):
+            documents.append(
+                Document(
+                    id=chunk.chunk_id,
+                    content=chunk.text,
+                    embedding=row.tolist(),
+                    meta={
+                        "chunk_id": chunk.chunk_id,
+                        "document_id": chunk.document_id,
+                        "title": chunk.title,
+                        "collection": chunk.collection,
+                        "source_path": str(chunk.source_path),
+                        "source_url": chunk.source_url,
+                        "page": chunk.page,
+                        "page_end": chunk.page_end,
+                        "token_count": chunk.token_count,
+                    },
+                )
+            )
+
+        return {"documents": documents}
 
 
 @component

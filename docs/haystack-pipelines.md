@@ -6,6 +6,21 @@ normalizes text, counts it and round-trips its graph through YAML.
 The [component map](haystack-component-map.md) names existing code, typed
 boundaries and the native alternatives we are not selecting for the first port.
 
+### Implemented import component (#86)
+
+`IndexLoader` in `src/mini_rag/haystack_pipeline/components.py` now combines
+the planned loader and adapter roles. Construct it with `index_dir` and an
+optional `chunks_path`, then await `run_async()` to receive
+`{"documents": list[Document]}`. It also runs inside `Pipeline.run_async()`;
+its synchronous `run()` deliberately raises `NotImplementedError`.
+
+The component delegates validation to `storage.load_index_async`, preserves
+source order, IDs, exact text, vector rows and all Chunk metadata, and serializes
+`source_path` as a string. It performs no network calls or source-file writes.
+The writer, store persistence and CLI remain future steps. Offline coverage in
+`tests/test_haystack_indexing.py` uses tiny files, including repeated text with
+distinct IDs, multi-page chunks and invalid cached artifacts.
+
 **Legend:** dashed boxes are planned custom application adapters; solid component
 boxes are Haystack core; cylinders are files on local disk or an explicitly
 labelled RAM store. No document-embedding API participates in indexing.

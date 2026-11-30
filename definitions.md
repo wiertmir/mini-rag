@@ -122,3 +122,45 @@ computed earlier and saved on disk. IndexLoader reuses these saved artifacts
 rather than reading PDFs and calculating embeddings again. Its existing name is
 appropriate because loading is its main operation; adapting to Documents is part
 of that operation. Renaming it to IndexAdapter is optional, not required by #87.
+
+## Persistence
+
+Saving data so a new Python process can load it after the old process exits.
+In #88 save the InMemoryDocumentStore's Documents and configuration, not just
+the Pipeline's component graph. In Haystack 3.5.0 the store provides
+`save_to_disk(path: str)` and `InMemoryDocumentStore.load_from_disk(path: str)`.
+
+More: [in-memory store](https://docs.haystack.deepset.ai/docs/inmemorydocumentstore).
+
+## Idempotency
+
+Repeating an operation leaves the same final state as doing it once.
+Importing the same chunk IDs twice must leave the same Documents in the store.
+SKIP can write zero on the second import; OVERWRITE can write N again. Both can
+be idempotent because the final saved contents are unchanged. Testing only a new
+empty store each time does not prove repeat-import behavior.
+
+More: [idempotence](https://en.wikipedia.org/wiki/Idempotence).
+
+## Source identity / fingerprint
+
+A small record used to detect changed input. For #88 it contains hashes of the
+chunk file and matrix file, the embedding model/dimension and ingest settings.
+A SHA-256 hash is calculated from file bytes; changed bytes change the hash with
+overwhelming probability. A file path or model name alone cannot prove that the
+vectors stayed the same. Bind this record to the accepted saved store, not just
+to the latest attempted import.
+
+More: [hashlib](https://docs.python.org/3/library/hashlib.html).
+
+## Atomic file replacement
+
+Publish a fully written temporary file by replacing the destination in one
+filesystem operation. Readers see the old file or the complete new file rather
+than an incomplete file being written. For #88 preserve the old accepted store
+if validation or writing the candidate fails. The temporary file must be on the
+same filesystem. Atomic replacement of one file does not make two separate
+replacements a single transaction. It also does not, by itself, promise survival
+of every power-loss scenario.
+
+More: [os.replace](https://docs.python.org/3/library/os.html#os.replace).

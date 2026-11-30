@@ -163,3 +163,136 @@ async def test_invalid_cache_raises_without_rewriting_or_network(
     with pytest.raises(expected):
         await IndexLoader(index_dir).run_async()
     assert snapshot(tmp_path) == before
+
+
+@pytest.fixture
+def writer_index(cached_index: tuple[Path, Path, list[Chunk]]) -> tuple[Path, list[Chunk]]:
+    index_dir, chunks_path, chunks = cached_index
+    chunks = [
+        *chunks,
+        chunks[0].model_copy(update={"chunk_id": "third_p004_c002", "text": "Different text"}),
+    ]
+    chunks_path.write_text("".join(c.model_dump_json() + "\n" for c in chunks), encoding="utf-8")
+    save_index(
+        index_dir,
+        np.array([[2, 0, 0], [0, 3, 0], [0, 0, 4]], dtype=np.float32),
+        EmbeddingManifest(
+            model="offline-fixture",
+            dimension=3,
+            records=3,
+            chunks_path=chunks_path,
+            chunks_sha256=calculate_file_sha(chunks_path),
+        ),
+    )
+    return index_dir, chunks
+
+
+async def test_indexing_factory_only_builds_with_supplied_dependencies(
+    writer_index: tuple[Path, list[Chunk]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.indexing import build_indexing_pipeline
+
+    def deny_execution(*args: object, **kwargs: object) -> None:
+        pytest.fail("Factory must not execute indexing during construction")
+
+    monkeypatch.setattr(Pipeline, "run", deny_execution)
+    monkeypatch.setattr(Pipeline, "run_async", deny_execution)
+    loader = IndexLoader(writer_index[0])
+    store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
+    pipeline = build_indexing_pipeline(loader, store, DuplicatePolicy.SKIP)
+    assert isinstance(pipeline, Pipeline)
+    assert pipeline.get_component("vector_loader") is loader
+    writer = pipeline.get_component("doc_writer")
+    assert writer.document_store is store
+    assert writer.policy is DuplicatePolicy.SKIP
+    assert store.count_documents() == 0
+
+
+@pytest.mark.parametrize("policy_name, second_count", [("SKIP", 0), ("OVERWRITE", 3)])
+async def test_indexing_preserves_cached_documents_and_repeat_write_counts(
+    writer_index: tuple[Path, list[Chunk]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_name: str,
+    second_count: int,
+) -> None:
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.indexing import build_indexing_pipeline
+
+    def deny_embedding(*args: object, **kwargs: object) -> None:
+        pytest.fail("Indexing must reuse cached embeddings")
+
+    # Any use of the existing document embedding path is forbidden, even offline.
+    from openai import AsyncOpenAI
+
+    monkeypatch.setattr(AsyncOpenAI, "__init__", deny_embedding)
+    index_dir, chunks = writer_index
+    before = snapshot(tmp_path)
+    store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
+    pipeline = build_indexing_pipeline(IndexLoader(index_dir), store, DuplicatePolicy[policy_name])
+    for expected_count in (3, second_count):
+        result = await pipeline.run_async({})
+        assert result["doc_writer"]["documents_written"] == expected_count
+        assert store.count_documents() == 3
+        by_id = {doc.id: doc for doc in store.filter_documents()}
+        assert set(by_id) == {chunk.chunk_id for chunk in chunks}
+        for chunk, row in zip(chunks, ([2, 0, 0], [0, 3, 0], [0, 0, 4]), strict=True):
+            stored = by_id[chunk.chunk_id]
+            assert stored.content == chunk.text
+            assert stored.meta == chunk.model_dump(mode="json", exclude={"text"})
+            np.testing.assert_allclose(stored.embedding, row, rtol=0, atol=1e-7)
+        # Non-unit vectors distinguish raw cosine from dot product and catch row swaps.
+        assert store.embedding_similarity_function == "cosine"
+        hits = store.embedding_retrieval([0.0, 1.0, 0.0], top_k=3, scale_score=False)
+        assert hits[0].id == chunks[1].chunk_id
+        assert hits[0].score == pytest.approx(1.0, abs=1e-7)
+        assert all(hit.score == pytest.approx(0.0, abs=1e-7) for hit in hits[1:])
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("policy_name, expected_text", [("SKIP", "old"), ("OVERWRITE", "new")])
+async def test_indexing_honors_policy_for_an_existing_id(
+    writer_index: tuple[Path, list[Chunk]], policy_name: str, expected_text: str
+) -> None:
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.indexing import build_indexing_pipeline
+
+    index_dir, chunks = writer_index
+    store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
+    store.write_documents([Document(id=chunks[0].chunk_id, content="old", embedding=[1, 0, 0])])
+    pipeline = build_indexing_pipeline(IndexLoader(index_dir), store, DuplicatePolicy[policy_name])
+    result = await pipeline.run_async({})
+    assert result["doc_writer"]["documents_written"] == (2 if policy_name == "SKIP" else 3)
+    stored = {doc.id: doc for doc in store.filter_documents()}
+    assert stored[chunks[0].chunk_id].content == (
+        "old" if expected_text == "old" else chunks[0].text
+    )
+    assert store.count_documents() == 3
+
+
+async def test_indexing_rejects_invalid_cache_before_writing(
+    writer_index: tuple[Path, list[Chunk]],
+) -> None:
+    from haystack.core.errors import PipelineRuntimeError
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.indexing import build_indexing_pipeline
+
+    index_dir, _ = writer_index
+    (index_dir / "embeddings.npy").unlink()
+    store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
+    existing = Document(id="unrelated", content="keep me", embedding=[1.0, 0.0, 0.0])
+    store.write_documents([existing])
+    pipeline = build_indexing_pipeline(IndexLoader(index_dir), store, DuplicatePolicy.SKIP)
+    with pytest.raises(PipelineRuntimeError) as error:
+        await pipeline.run_async({})
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+    assert store.filter_documents() == [existing]

@@ -6,9 +6,9 @@ The current dependency is `haystack-ai==3.5` in [pyproject.toml](pyproject.toml)
 installed as 3.5.0. API details below were checked against that installed release's
 source and docstrings; the general website links may describe a newer release.
 
-## Pinned release
+## Pinned Haystack version
 
-A library version fixed in the project's dependency configuration. Here
+The Haystack library version fixed in the project's dependency configuration. Here
 `haystack-ai==3.5` selects Haystack 3.5.0, not whichever version is newest when you
 read the issue. “Selected release” meant this same version, not another selection
 Mirek needs to make. Check it with `python -m pip show haystack-ai`.
@@ -107,3 +107,18 @@ secretly fetch a different notebook. This lets a test supply a tiny source and
 inspect exactly the store that was used.
 
 More: [dependency injection explanation](https://martinfowler.com/articles/injection.html).
+
+## Which class owns which setting?
+
+| Setting or value | Owner / location |
+| --- | --- |
+| `document_store`, `policy` | Arguments to `DocumentWriter(...)` |
+| `DuplicatePolicy.SKIP`, `DuplicatePolicy.OVERWRITE` | Members of Haystack's `DuplicatePolicy` enum, passed as the writer's `policy` |
+| `embedding_similarity_function` | Argument to `InMemoryDocumentStore(...)`, not the loader or writer |
+| `index_dir`, `chunks_path` | Arguments to our `IndexLoader(...)` |
+
+“Cached” describes the input, not another component: chunks and embeddings were
+computed earlier and saved on disk. IndexLoader reuses these saved artifacts
+rather than reading PDFs and calculating embeddings again. Its existing name is
+appropriate because loading is its main operation; adapting to Documents is part
+of that operation. Renaming it to IndexAdapter is optional, not required by #87.

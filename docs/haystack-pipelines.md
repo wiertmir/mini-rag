@@ -179,3 +179,22 @@ diagrams and checking the source/API links verifies documentation consistency,
 not that the RAG graphs run. Later task PRs provide implementation tests and
 saved comparison evidence. Do not regenerate the frozen Week 1 baseline or
 claim measured parity from this documentation-only PR.
+
+## Cached-index writer pipeline
+
+`build_indexing_pipeline` in `haystack_pipeline/indexing.py` receives an existing
+`IndexLoader`, a caller-owned document store and an explicit `DuplicatePolicy`.
+It returns an unexecuted Pipeline connecting `vector_loader.documents` to
+`doc_writer.documents`. The caller runs it with `await pipeline.run_async({})`
+and reads `result["doc_writer"]["documents_written"]`. Keep the same store object
+to inspect saved Documents or repeat an import.
+
+For this comparison, create the in-memory store with
+`embedding_similarity_function="cosine"`. The factory does not configure or
+replace the supplied store. IndexLoader is async-only and reuses cached vectors;
+there are no cleaning, splitting or embedding components in this graph.
+
+For N distinct IDs, SKIP writes N then 0 on two unchanged imports; OVERWRITE
+writes N on both runs. Both leave N Documents in the same store. Neither policy
+removes old IDs absent from changed input. Persistence and changed-source
+handling remain a later step, not a feature of this factory.

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -22,10 +23,7 @@ from mini_rag.haystack_pipeline.indexing import (
 from mini_rag.helpers import ErrorHandler
 
 
-# The settings class lives in `index_cli.py``, not in `config.py``.
-# One of its fields has the type `DuplicatePolicy``, which comes from Haystack.
-# If the class were in `config.py``, every command (`ingest``, `embed``, `retrieve``, …) would
-# load Haystack at start-up just to read its settings.
+# Kept out of config.py so other commands do not import Haystack.
 class HaystackIndexConfig(Config):
     model_config = SettingsConfigDict(toml_table_header=("haystack_index",))
 
@@ -42,7 +40,8 @@ class HaystackIndexConfig(Config):
         description="The file where the content of Haystack document store is stored",
     )
     identity_path: Path = Field(
-        default=DEFAULT_SOURCE_IDENTITY_PATH, description="Manifest of Haystack document store"
+        default=DEFAULT_SOURCE_IDENTITY_PATH,
+        description="File recording the source index the store was built from",
     )
     duplicate_policy: DuplicatePolicy = Field(
         default=DuplicatePolicy.OVERWRITE,
@@ -53,7 +52,7 @@ class HaystackIndexConfig(Config):
     )
 
 
-async def _run_async(argv: Sequence[str] | None = None):
+async def _run_async(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="python -m mini_rag.haystack_pipeline.index_cli",
         description=__doc__,
@@ -64,14 +63,20 @@ async def _run_async(argv: Sequence[str] | None = None):
     config = load_config(HaystackIndexConfig, argv, parser)
     rich_struct.log.configure(console=False, file=config.log_folder)
 
-    result = await import_index_data_async(
-        config.index_dir,
-        config.chunks,
-        config.store_path,
-        config.identity_path,
-        config.duplicate_policy,
-        config.rebuild,
-    )
+    haystack_logger = logging.getLogger("haystack")
+    previous_level = haystack_logger.level
+    haystack_logger.setLevel(logging.ERROR)
+    try:
+        result = await import_index_data_async(
+            index_dir=config.index_dir,
+            chunks_path=config.chunks,
+            document_path=config.store_path,
+            identity_path=config.identity_path,
+            duplicate_policy=config.duplicate_policy,
+            rebuild=config.rebuild,
+        )
+    finally:
+        haystack_logger.setLevel(previous_level)
 
     table = Table(header_style="bold cyan")
     table.add_column("Setting")
@@ -88,11 +93,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         asyncio.run(_run_async(argv))
 
 
-# The command lives in its own file, not in `indexing.py``. Do not add `if __name__ == "__main__"`
-# to `indexing.py`. With `python -m`, Python loads that file twice: once under the name `__main__`,
-# and again as `mini_rag.haystack_pipeline.indexing`` when `components.py`` imports it.
-# Two different `SourceIdentity`` classes then exist, and the second run of the command fails with
-# `DocumentIndexStaleError`` although nothing changed
+# Separate module: running indexing.py with python -m loads it twice (two SourceIdentity classes).
 
 if __name__ == "__main__":
     main()

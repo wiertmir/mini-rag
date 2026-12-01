@@ -207,7 +207,7 @@ def test_missing_yaml_raises_file_not_found(tmp_path: Path) -> None:
         load_indexing_graph(tmp_path / "missing.yaml")
 
 
-def test_fresh_process_loads_the_yaml_and_imports(index_dir: Path, tmp_path: Path) -> None:
+async def test_fresh_process_loads_the_yaml_and_imports(index_dir: Path, tmp_path: Path) -> None:
     script = (
         "import asyncio, json, sys\n"
         "from pathlib import Path\n"
@@ -242,3 +242,10 @@ def test_fresh_process_loads_the_yaml_and_imports(index_dir: Path, tmp_path: Pat
     assert [row[0] for row in rows] == ["a_p001_c001", "b_p001_c001"]
     assert rows[0][2] == [0.0, 3.0, 0.0]
     assert rows[1][1] == f"{FIXTURE_TEXT} b"
+
+    factory = build_indexing_pipeline(
+        InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False),
+        DuplicatePolicy.OVERWRITE,
+    )
+    from_code = await import_with(factory, index_dir)
+    assert rows == [[doc_id, text, vector] for doc_id, text, vector in from_code]

@@ -514,3 +514,42 @@ async def test_persistence_invalid_input_preserves_accepted(cached_index, tmp_pa
             duplicate_policy=DuplicatePolicy.OVERWRITE,
         )
     assert snapshot(tmp_path) == before
+
+
+async def test_persistence_creates_missing_destination_folders(cached_index, tmp_path):
+    from mini_rag.haystack_pipeline.indexing import import_index_data_async
+
+    index_dir, _, chunks = cached_index
+    document_path = tmp_path / "new" / "store" / "store.json"
+    identity_path = tmp_path / "new" / "identity" / "identity.json"
+    result = await import_index_data_async(
+        index_dir, document_path=document_path, identity_path=identity_path
+    )
+    assert result.final_doc_number == len(chunks)
+    # Only the two destination files remain; the temporary folder is gone.
+    assert [p.name for p in document_path.parent.iterdir()] == ["store.json"]
+    assert [p.name for p in identity_path.parent.iterdir()] == ["identity.json"]
+
+
+async def test_persistence_default_policy_allows_repeated_import(cached_index, tmp_path):
+    from mini_rag.haystack_pipeline.indexing import import_index_data_async
+
+    index_dir, _, chunks = cached_index
+    paths = {"document_path": tmp_path / "s.json", "identity_path": tmp_path / "i.json"}
+    first = await import_index_data_async(index_dir, **paths)
+    second = await import_index_data_async(index_dir, **paths)
+    assert first.final_doc_number == second.final_doc_number == len(chunks)
+    assert_documents(second.store.filter_documents(), chunks)
+
+
+async def test_persistence_similarity_error_names_the_saved_value(cached_index, tmp_path):
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+
+    from mini_rag.haystack_pipeline.indexing import load_document_data
+
+    document_path, identity_path, _ = await seed_accepted(cached_index[0], tmp_path)
+    store = InMemoryDocumentStore(embedding_similarity_function="dot_product")
+    store.embedding_similarity_function = "euclidean"  # type: ignore[assignment]
+    store.save_to_disk(str(document_path))
+    with pytest.raises(ValueError, match="got 'euclidean'"):
+        load_document_data(document_path, identity_path)

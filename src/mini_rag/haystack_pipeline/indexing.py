@@ -76,7 +76,7 @@ async def import_index_data_async(
     chunks_path: Path | None = None,
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
     identity_path: Path = DEFAULT_SOURCE_IDENTITY_PATH,
-    duplicate_policy: DuplicatePolicy = DuplicatePolicy.NONE,
+    duplicate_policy: DuplicatePolicy = DuplicatePolicy.OVERWRITE,
     rebuild: bool = False,
 ) -> DocumentImportResult:
     from mini_rag.haystack_pipeline.components import IndexLoader
@@ -152,7 +152,9 @@ def load_document_data(
     store = InMemoryDocumentStore.load_from_disk(str(document_path))
 
     if store.embedding_similarity_function != "cosine":
-        raise ValueError("Expected store similarity 'cosine', got 'dot_product'")
+        raise ValueError(
+            f"Expected store similarity 'cosine', got {store.embedding_similarity_function!r}"
+        )
 
     logger.info("Loading document source identity from {}", identity_path)
     with open(identity_path, mode="r", encoding="utf-8") as identity_file:
@@ -168,6 +170,9 @@ def save_document_data(
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
     identity_path: Path = DEFAULT_SOURCE_IDENTITY_PATH,
 ):
+    document_path.parent.mkdir(parents=True, exist_ok=True)
+    identity_path.parent.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory(dir=document_path.parent) as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
 
@@ -182,11 +187,9 @@ def save_document_data(
             json.dump(source_identity.model_dump(mode="json"), source_identity_file, indent=2)
 
         logger.info("Saving store documents to {}", document_path)
-        document_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_doc_path.replace(document_path)
 
         logger.info("Saving source identity to {}", identity_path)
-        identity_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_identity_path.replace(identity_path)
 
 

@@ -4,30 +4,69 @@ from pathlib import Path
 
 import numpy as np
 from haystack import Document, Pipeline, component
+from pydantic import BaseModel
 from rich_struct import print_obj
 
 from mini_rag.haystack_pipeline.errors import SourceIndexCorruptedError
-from mini_rag.haystack_pipeline.indexing import SourceIdentity
+from mini_rag.models import IngestManifestParameters
 from mini_rag.storage import load_index_async
+
+
+class SourceIdentity(BaseModel):
+    chunks_sha256: str
+    embeddings_sha256: str
+    embedding_model: str
+    embedding_dimension: int
+    ingest_parameters: IngestManifestParameters
+
+    @classmethod
+    def from_json_data(cls, data: object) -> "SourceIdentity":
+        if not isinstance(data, dict):
+            raise ValueError("source identity: expected a JSON object")  # noqa: TRY004
+
+        string_fields = ("chunks_sha256", "embeddings_sha256", "embedding_model")
+        for field_name in string_fields:
+            if field_name not in data:
+                raise ValueError(f"{field_name}: required field is missing")
+            if not isinstance(data[field_name], str):
+                raise ValueError(f"{field_name}: expected a string")  # noqa: TRY004
+
+        if "embedding_dimension" not in data:
+            raise ValueError("embedding_dimension: required field is missing")
+        embedding_dimension = data["embedding_dimension"]
+        if (
+            isinstance(embedding_dimension, bool)
+            or not isinstance(embedding_dimension, int)
+            or embedding_dimension <= 0
+        ):
+            raise ValueError("embedding_dimension: expected a positive integer")
+
+        if "ingest_parameters" not in data:
+            raise ValueError("ingest_parameters: required field is missing")
+        ingest_parameters = data["ingest_parameters"]
+        if not isinstance(ingest_parameters, dict):
+            raise ValueError("ingest_parameters: expected a JSON object")  # noqa: TRY004
+
+        return cls(**data)
 
 
 @component
 class IndexLoader:
     """Loads index chunks into haystack Documents"""
 
-    def __init__(self, index_dir: Path, chunks_path: Path | None = None):
-        self._index_dir = index_dir
-        self._chunks_path = chunks_path
-
     @component.output_types(documents=list[Document], source_identity=SourceIdentity)
-    def run(self) -> dict[str, list[Document] | SourceIdentity]:
+    def run(
+        self, index_dir: Path, chunks_path: Path | None = None
+    ) -> dict[str, list[Document] | SourceIdentity]:
         raise NotImplementedError(
             "IndexLoader supports async execution only; use Pipeline.run_async()."
         )
 
     @component.output_types(documents=list[Document], source_identity=SourceIdentity)
-    async def run_async(self) -> dict[str, list[Document] | SourceIdentity]:
-        loaded_index = await load_index_async(self._index_dir, self._chunks_path)
+    async def run_async(
+        self, index_dir: Path, chunks_path: Path | None = None
+    ) -> dict[str, list[Document] | SourceIdentity]:
+        loaded_index = await load_index_async(index_dir, chunks_path)
 
         if len(loaded_index.chunks) != len({chunk.chunk_id for chunk in loaded_index.chunks}):
             raise SourceIndexCorruptedError("`chunk_id` are not unique")

@@ -93,7 +93,5 @@ def main(argv: Sequence[str] | None = None) -> None:
         asyncio.run(_run_async(argv))
 
 
-# Separate module: running indexing.py with python -m loads it twice (two SourceIdentity classes).
-
 if __name__ == "__main__":
     main()

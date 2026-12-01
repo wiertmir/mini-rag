@@ -1,5 +1,6 @@
 """Offline tests for saving and loading the indexing graph (#90)."""
 
+import asyncio
 import json
 import os
 import socket
@@ -227,7 +228,9 @@ async def test_fresh_process_loads_the_yaml_and_imports(index_dir: Path, tmp_pat
     }
     env.pop("OPENAI_API_KEY", None)
 
-    done = subprocess.run(
+    # In a thread, so the blocking subprocess call does not stall the test's event loop.
+    done = await asyncio.to_thread(
+        subprocess.run,
         [sys.executable, "-c", script, str(COMMITTED_GRAPH), str(index_dir)],
         cwd=tmp_path,
         env=env,

@@ -9,9 +9,10 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "aiofiles==25.1",
     "asyncstdlib==3.14",
+    "deepdiff==9.2.1",
     "haystack-ai==3.5",
     "numpy==2.5.5",
-    "openai==3.60",
+    "openai==3.61.0",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.3",
     "pymupdf==2.2",

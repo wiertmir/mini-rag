@@ -207,6 +207,7 @@ async def test_score_filter_and_no_evidence_refusal(
         records=2,
         chunks_path=tmp_path / "chunks.jsonl",
         chunks_sha256="0" * 64,
+        embeddings_sha256="0" * 64,
     )
     ingest_manifest = IngestManifest(
         parameters=IngestManifestParameters(
@@ -342,7 +343,7 @@ async def test_retriever_loads_once_and_uses_manifest_model_for_every_query(
     from types import SimpleNamespace
 
     from mini_rag import llm
-    from mini_rag.storage import calculate_file_sha, save_index
+    from mini_rag.storage import save_index
 
     monkeypatch.chdir(tmp_path)
     chunks = tmp_path / "chunks_600_90.jsonl"
@@ -352,13 +353,8 @@ async def test_retriever_loads_once_and_uses_manifest_model_for_every_query(
     save_index(
         index,
         np.eye(2, dtype=np.float32),
-        EmbeddingManifest(
-            model="manifest-specific-model",
-            dimension=2,
-            records=2,
-            chunks_path=chunks,
-            chunks_sha256=calculate_file_sha(chunks),
-        ),
+        "manifest-specific-model",
+        chunks,
     )
     loader = AsyncMock(wraps=llm.load_index_async)
     monkeypatch.setattr(llm, "load_index_async", loader)

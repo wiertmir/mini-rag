@@ -11,14 +11,13 @@ from mini_rag.config import RetrieveConfig, load_config
 from mini_rag.errors import DimensionMismatchError, StaleIndexError
 from mini_rag.models import (
     Chunk,
-    EmbeddingManifest,
     IngestManifest,
     IngestManifestParameters,
     IngestManifestSummary,
     SearchResult,
 )
 from mini_rag.retrieve import main, preview, retrieve_async, search
-from mini_rag.storage import calculate_file_sha, load_index_async, save_index
+from mini_rag.storage import load_index_async, save_index
 
 
 def make_chunk(document_id: str) -> Chunk:
@@ -208,15 +207,8 @@ def mini_index(tmp_path: Path) -> tuple[Path, Path, list[Chunk]]:
     write_chunks(chunks_path, chunks)
     write_ingest_manifest(chunks_path)
     matrix = np.eye(2, dtype=np.float32)
-    manifest = EmbeddingManifest(
-        model="index-model",
-        dimension=2,
-        records=2,
-        chunks_path=chunks_path,
-        chunks_sha256=calculate_file_sha(chunks_path),
-    )
     index_dir = tmp_path / "index"
-    save_index(index_dir, matrix, manifest)
+    save_index(index_dir, matrix, "index-model", chunks_path)
     return index_dir, chunks_path, chunks
 
 

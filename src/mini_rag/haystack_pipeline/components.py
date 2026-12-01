@@ -2,9 +2,12 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 from haystack import Document, Pipeline, component
 from rich_struct import print_obj
 
+from mini_rag.haystack_pipeline.errors import SourceIndexCorruptedError
+from mini_rag.haystack_pipeline.indexing import SourceIdentity
 from mini_rag.storage import load_index_async
 
 
@@ -16,15 +19,21 @@ class IndexLoader:
         self._index_dir = index_dir
         self._chunks_path = chunks_path
 
-    @component.output_types(documents=list[Document])
-    def run(self) -> dict[str, list[Document]]:
+    @component.output_types(documents=list[Document], source_identity=SourceIdentity)
+    def run(self) -> dict[str, list[Document] | SourceIdentity]:
         raise NotImplementedError(
             "IndexLoader supports async execution only; use Pipeline.run_async()."
         )
 
-    @component.output_types(documents=list[Document])
-    async def run_async(self) -> dict[str, list[Document]]:
+    @component.output_types(documents=list[Document], source_identity=SourceIdentity)
+    async def run_async(self) -> dict[str, list[Document] | SourceIdentity]:
         loaded_index = await load_index_async(self._index_dir, self._chunks_path)
+
+        if len(loaded_index.chunks) != len({chunk.chunk_id for chunk in loaded_index.chunks}):
+            raise SourceIndexCorruptedError("`chunk_id` are not unique")
+
+        if not np.isfinite(loaded_index.embeddings_matrix).all():
+            raise SourceIndexCorruptedError("Embedding matrix contains NaNs or infinities")
 
         documents: list[Document] = []
         for chunk, row in zip(loaded_index.chunks, loaded_index.embeddings_matrix):
@@ -47,7 +56,15 @@ class IndexLoader:
                 )
             )
 
-        return {"documents": documents}
+        source_identity = SourceIdentity(
+            chunks_sha256=loaded_index.embedding_manifest.chunks_sha256,
+            embeddings_sha256=loaded_index.embedding_manifest.embeddings_sha256,
+            embedding_model=loaded_index.embedding_manifest.model,
+            embedding_dimension=loaded_index.embedding_manifest.dimension,
+            ingest_parameters=loaded_index.ingest_manifest.parameters,
+        )
+
+        return {"documents": documents, "source_identity": source_identity}
 
 
 @component

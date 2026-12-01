@@ -10,9 +10,8 @@ import pytest_asyncio
 from haystack import Document, Pipeline
 
 from mini_rag.errors import DimensionMismatchError, IndexAndChunksNotSyncError, StaleIndexError
-from mini_rag.hashing import calculate_file_sha
 from mini_rag.haystack_pipeline.components import IndexLoader
-from mini_rag.models import Chunk, EmbeddingManifest
+from mini_rag.models import Chunk
 from mini_rag.storage import save_index
 
 
@@ -72,13 +71,8 @@ def cached_index(tmp_path: Path) -> tuple[Path, Path, list[Chunk]]:
     save_index(
         index_dir,
         np.array([[1, 0, 0], [0, 1, 0]], dtype=np.float32),
-        EmbeddingManifest(
-            model="offline-fixture",
-            dimension=3,
-            records=2,
-            chunks_path=chunks_path,
-            chunks_sha256=calculate_file_sha(chunks_path),
-        ),
+        "offline-fixture",
+        chunks_path,
     )
     return index_dir, chunks_path, chunks
 
@@ -106,7 +100,7 @@ async def test_cached_loader_preserves_documents_and_source_files(
     index_dir, _, chunks = cached_index
     before = snapshot(tmp_path)
     result = await IndexLoader(index_dir).run_async()
-    assert set(result) == {"documents"}
+    assert set(result) == {"documents", "source_identity"}
     assert_documents(result["documents"], chunks)
     assert snapshot(tmp_path) == before
 
@@ -176,13 +170,8 @@ def writer_index(cached_index: tuple[Path, Path, list[Chunk]]) -> tuple[Path, li
     save_index(
         index_dir,
         np.array([[2, 0, 0], [0, 3, 0], [0, 0, 4]], dtype=np.float32),
-        EmbeddingManifest(
-            model="offline-fixture",
-            dimension=3,
-            records=3,
-            chunks_path=chunks_path,
-            chunks_sha256=calculate_file_sha(chunks_path),
-        ),
+        "offline-fixture",
+        chunks_path,
     )
     return index_dir, chunks
 

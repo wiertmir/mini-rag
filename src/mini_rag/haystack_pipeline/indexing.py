@@ -168,7 +168,7 @@ def build_indexing_pipeline(
     return pipeline
 
 
-GRAPH_SIMILARITY_FUNC: Final[str] = "cosine"
+GRAPH_SIMILARITY_FUNC: Final = "cosine"
 GRAPH_INDEX: Final[str] = "mini-rag-indexing"
 GRAPH_SHARED: Final[bool] = False
 

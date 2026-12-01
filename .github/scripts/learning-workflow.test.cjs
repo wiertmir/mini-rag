@@ -123,6 +123,34 @@ test('failed Copilot assignment is explicit, not a successful no-op', async () =
   assert.ok(!h.calls.some(([name]) => name === 'comment'));
 });
 
+test('Copilot shown as the "Copilot" bot user counts as an accepted assignment', async () => {
+  const h = harness(); h.state.pulls = [pr]; h.state.assignees = [{login: 'Copilot', type: 'Bot'}];
+  await requestAgent(h);
+  assert.ok(h.calls.some(([name]) => name === 'comment'));
+});
+
+test('a transient compare 5xx is retried before opening the PR', async () => {
+  const workflow = require('./learning-workflow.cjs');
+  const h = harness(); workflow.retryDelayMs = 0;
+  let failures = 2;
+  const compare = h.github.rest.repos.compareCommitsWithBasehead;
+  h.github.rest.repos.compareCommitsWithBasehead = async args => {
+    if (failures-- > 0) throw Object.assign(new Error('diff temporarily unavailable'), {status: 500});
+    return compare(args);
+  };
+  await syncPullRequest(h);
+  assert.ok(h.calls.some(([name]) => name === 'create'));
+});
+
+test('a non-transient compare error is not retried', async () => {
+  const h = harness(); let calls = 0;
+  h.github.rest.repos.compareCommitsWithBasehead = async () => {
+    calls++; throw Object.assign(new Error('Not Found'), {status: 404});
+  };
+  await assert.rejects(syncPullRequest(h), /Not Found/);
+  assert.equal(calls, 1);
+});
+
 test('prompt requires evidence and preserves human review', () => {
   const text = agentPrompt({issue, pr, sha: 'abc'});
   for (const clause of ['Never merge', 'Uncheck unsupported items', 'offline tests', 'learning-tests.agent.md']) {

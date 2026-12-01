@@ -1,6 +1,20 @@
 const START = '<!-- learning-card:start -->';
 const END = '<!-- learning-card:end -->';
+// GitHub reports the Copilot coding agent either as the app bot or as the "Copilot" bot user.
+const COPILOT_LOGINS = new Set(['copilot-swe-agent[bot]', 'copilot']);
 const releases = require('../learning-releases.json');
+
+// The compare endpoint sometimes fails with a transient 5xx ("diff temporarily unavailable").
+async function withRetry(call, {attempts = 4, delayMs = 2000} = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await call();
+    } catch (error) {
+      if (attempt >= attempts || !(error.status >= 500)) throw error;
+      await new Promise(resolve => setTimeout(resolve, delayMs * attempt));
+    }
+  }
+}
 
 function baseForIssue(number, defaultBranch) {
   return releases.weeks.find(week => week.issues.includes(number))?.branch || defaultBranch;
@@ -51,9 +65,10 @@ async function syncPullRequest({github, context, core}) {
   const {data: metadata} = await github.rest.repos.get({owner, repo});
   const defaultBranch = metadata.default_branch;
   const base = baseForIssue(number, defaultBranch);
-  const {data: comparison} = await github.rest.repos.compareCommitsWithBasehead({
-    owner, repo, basehead: `${base}...${branch}`
-  });
+  // per_page: 1 because only ahead_by is needed.
+  const {data: comparison} = await withRetry(() => github.rest.repos.compareCommitsWithBasehead({
+    owner, repo, basehead: `${base}...${branch}`, per_page: 1
+  }), {delayMs: module.exports.retryDelayMs});
   // GitHub's Create branch starts at the base tip: wait for an actual commit.
   if (!comparison.ahead_by) return;
   const {data: pulls} = await github.rest.pulls.list({owner, repo, state: 'open', head: `${owner}:${branch}`});
@@ -161,7 +176,7 @@ async function requestAgent({github, context, core}) {
   if (comments.some(c => c.user?.login === owner && c.body?.includes(`<!-- learning-agent:${run.head_sha} -->`))) return;
   await github.rest.issues.addAssignees({owner, repo, issue_number: pr.number, assignees: ['copilot-swe-agent[bot]']});
   const {data: assigned} = await github.rest.issues.get({owner, repo, issue_number: pr.number});
-  if (!assigned.assignees.some(a => a.login === 'copilot-swe-agent[bot]')) {
+  if (!assigned.assignees.some(a => COPILOT_LOGINS.has((a.login || '').toLowerCase()))) {
     throw new Error('Copilot assignment was not accepted; check agent availability and user-token permissions.');
   }
   await github.rest.issues.createComment({owner, repo, issue_number: pr.number,
@@ -169,4 +184,4 @@ async function requestAgent({github, context, core}) {
   core.info(`Requested Copilot tests and checklist assessment for ${pr.html_url} at ${run.head_sha}`);
 }
 
-module.exports = {copyProjectsAfterSync, copyIssueProjects, baseForIssue, issueNumber, doneWhen, managedBody, agentPrompt, syncPullRequest, requestAgent};
+module.exports = {retryDelayMs: 2000, withRetry, copyProjectsAfterSync, copyIssueProjects, baseForIssue, issueNumber, doneWhen, managedBody, agentPrompt, syncPullRequest, requestAgent};

@@ -98,7 +98,7 @@ async def test_cached_loader_preserves_documents_and_source_files(
 ) -> None:
     index_dir, _, chunks = cached_index
     before = snapshot(tmp_path)
-    result = await IndexLoader(index_dir).run_async()
+    result = await IndexLoader().run_async(index_dir)
     assert set(result) == {"documents", "source_identity"}
     assert isinstance(result["documents"], list)
     assert_documents(result["documents"], chunks)
@@ -113,7 +113,7 @@ async def test_explicit_chunks_override_replaces_stale_manifest_path(
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["chunks_path"] = str(chunks_path.parent / "missing.jsonl")
     path.write_text(json.dumps(manifest), encoding="utf-8")
-    result = await IndexLoader(index_dir, chunks_path).run_async()
+    result = await IndexLoader().run_async(index_dir, chunks_path)
     assert isinstance(result["documents"], list)
     assert_documents(result["documents"], chunks)
 
@@ -123,8 +123,8 @@ async def test_loader_exposes_documents_in_async_pipeline(
 ) -> None:
     index_dir, _, chunks = cached_index
     pipeline = Pipeline()
-    pipeline.add_component("loader", IndexLoader(index_dir))
-    result = await pipeline.run_async({})
+    pipeline.add_component("loader", IndexLoader())
+    result = await pipeline.run_async({"loader": {"index_dir": index_dir}})
     assert_documents(result["loader"]["documents"], chunks)
 
 
@@ -165,7 +165,7 @@ async def test_invalid_cache_raises_without_rewriting_or_network(
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     before = snapshot(tmp_path)
     with pytest.raises(expected) as exc_info:
-        await IndexLoader(index_dir).run_async()
+        await IndexLoader().run_async(index_dir)
     assert exc_info.type is expected
     if corruption == "dtype":
         assert "Expected float32 matrix" in str(exc_info.value)
@@ -202,11 +202,10 @@ async def test_indexing_factory_only_builds_with_supplied_dependencies(
 
     monkeypatch.setattr(Pipeline, "run", deny_execution)
     monkeypatch.setattr(Pipeline, "run_async", deny_execution)
-    loader = IndexLoader(writer_index[0])
     store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
-    pipeline = build_indexing_pipeline(loader, store, DuplicatePolicy.SKIP)
+    pipeline = build_indexing_pipeline(store, DuplicatePolicy.SKIP)
     assert isinstance(pipeline, Pipeline)
-    assert pipeline.get_component("vector_loader") is loader
+    assert isinstance(pipeline.get_component("vector_loader"), IndexLoader)
     from haystack.components.writers import DocumentWriter
 
     writer = pipeline.get_component("doc_writer")
@@ -239,9 +238,9 @@ async def test_indexing_preserves_cached_documents_and_repeat_write_counts(
     index_dir, chunks = writer_index
     before = snapshot(tmp_path)
     store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
-    pipeline = build_indexing_pipeline(IndexLoader(index_dir), store, DuplicatePolicy[policy_name])
+    pipeline = build_indexing_pipeline(store, DuplicatePolicy[policy_name])
     for expected_count in (3, second_count):
-        result = await pipeline.run_async({})
+        result = await pipeline.run_async({"vector_loader": {"index_dir": index_dir}})
         assert result["doc_writer"]["documents_written"] == expected_count
         assert store.count_documents() == 3
         by_id = {doc.id: doc for doc in store.filter_documents()}
@@ -273,8 +272,8 @@ async def test_indexing_honors_policy_for_an_existing_id(
     index_dir, chunks = writer_index
     store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
     store.write_documents([Document(id=chunks[0].chunk_id, content="old", embedding=[1, 0, 0])])
-    pipeline = build_indexing_pipeline(IndexLoader(index_dir), store, DuplicatePolicy[policy_name])
-    result = await pipeline.run_async({})
+    pipeline = build_indexing_pipeline(store, DuplicatePolicy[policy_name])
+    result = await pipeline.run_async({"vector_loader": {"index_dir": index_dir}})
     assert result["doc_writer"]["documents_written"] == (2 if policy_name == "SKIP" else 3)
     stored = {doc.id: doc for doc in store.filter_documents()}
     assert stored[chunks[0].chunk_id].content == (
@@ -297,9 +296,9 @@ async def test_indexing_rejects_invalid_cache_before_writing(
     store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
     existing = Document(id="unrelated", content="keep me", embedding=[1.0, 0.0, 0.0])
     store.write_documents([existing])
-    pipeline = build_indexing_pipeline(IndexLoader(index_dir), store, DuplicatePolicy.SKIP)
+    pipeline = build_indexing_pipeline(store, DuplicatePolicy.SKIP)
     with pytest.raises(PipelineRuntimeError) as error:
-        await pipeline.run_async({})
+        await pipeline.run_async({"vector_loader": {"index_dir": index_dir}})
     assert isinstance(error.value.__cause__, FileNotFoundError)
     assert store.filter_documents() == [existing]
 
@@ -309,7 +308,7 @@ async def test_indexing_rejects_invalid_cache_before_writing(
 async def seed_accepted(index_dir: Path, root: Path):
     from haystack.document_stores.in_memory import InMemoryDocumentStore
 
-    result = await IndexLoader(index_dir).run_async()
+    result = await IndexLoader().run_async(index_dir)
     store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
     assert isinstance(result["documents"], list)
     store.write_documents(result["documents"])
@@ -456,7 +455,7 @@ async def test_persistence_rejects_matrix_replaced_without_manifest_update(cache
     index_dir, _, _ = cached_index
     np.save(index_dir / "embeddings.npy", np.array([[0, 0, 1], [0, 1, 0]], dtype=np.float32))
     with pytest.raises(StaleIndexError):
-        await IndexLoader(index_dir).run_async()
+        await IndexLoader().run_async(index_dir)
 
 
 async def test_persistence_rebuild_removes_absent_ids(cached_index, tmp_path, monkeypatch):

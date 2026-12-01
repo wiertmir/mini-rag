@@ -10,6 +10,7 @@ import pytest_asyncio
 from haystack import Document, Pipeline
 
 from mini_rag.errors import DimensionMismatchError, IndexAndChunksNotSyncError, StaleIndexError
+from mini_rag.hashing import calculate_file_sha
 from mini_rag.haystack_pipeline.components import IndexLoader
 from mini_rag.models import Chunk
 from mini_rag.storage import save_index
@@ -19,8 +20,6 @@ from mini_rag.storage import save_index
 async def offline(monkeypatch: pytest.MonkeyPatch) -> None:
     # Install after pytest creates the loop: Windows uses a loopback socketpair
     # to initialize its event loop. The component itself still cannot connect.
-    monkeypatch.setenv("HAYSTACK_TELEMETRY_ENABLED", "false")
-    monkeypatch.setenv("DD_TRACE_ENABLED", "false")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     def deny_network(*args: object, **kwargs: object) -> None:
@@ -129,7 +128,9 @@ async def test_loader_exposes_documents_in_async_pipeline(
     assert_documents(result["loader"]["documents"], chunks)
 
 
-@pytest.mark.parametrize("corruption", ["hash", "shape", "dtype", "rows", "missing_matrix"])
+@pytest.mark.parametrize(
+    "corruption", ["hash", "embeddings_hash", "shape", "dtype", "rows", "missing_matrix"]
+)
 async def test_invalid_cache_raises_without_rewriting_or_network(
     cached_index: tuple[Path, Path, list[Chunk]], tmp_path: Path, corruption: str
 ) -> None:
@@ -138,6 +139,9 @@ async def test_invalid_cache_raises_without_rewriting_or_network(
     expected: type[Exception]
     if corruption == "hash":
         chunks_path.write_text(chunks_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        expected = StaleIndexError
+    elif corruption == "embeddings_hash":
+        np.save(matrix_path, np.ones((2, 3), dtype=np.float32))
         expected = StaleIndexError
     elif corruption == "shape":
         np.save(matrix_path, np.ones((2, 4), dtype=np.float32))
@@ -148,17 +152,23 @@ async def test_invalid_cache_raises_without_rewriting_or_network(
     elif corruption == "rows":
         # Manifest and matrix agree, but there are still two source chunks.
         np.save(matrix_path, np.ones((1, 3), dtype=np.float32))
-        manifest_path = index_dir / "embedding_manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["records"] = 1
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         expected = IndexAndChunksNotSyncError
     else:
         matrix_path.unlink()
         expected = FileNotFoundError
+    if corruption in {"shape", "dtype", "rows"}:
+        manifest_path = index_dir / "embedding_manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["embeddings_sha256"] = calculate_file_sha(matrix_path)
+        if corruption == "rows":
+            manifest["records"] = 1
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     before = snapshot(tmp_path)
-    with pytest.raises(expected):
+    with pytest.raises(expected) as exc_info:
         await IndexLoader(index_dir).run_async()
+    assert exc_info.type is expected
+    if corruption == "dtype":
+        assert "Expected float32 matrix" in str(exc_info.value)
     assert snapshot(tmp_path) == before
 
 
@@ -297,8 +307,6 @@ async def test_indexing_rejects_invalid_cache_before_writing(
 # Persistence contracts for #88. Seed accepted state independently of the saver
 # so its serialization failure does not hide defects in reload/rebuild paths.
 async def seed_accepted(index_dir: Path, root: Path):
-    from dataclasses import asdict
-
     from haystack.document_stores.in_memory import InMemoryDocumentStore
 
     result = await IndexLoader(index_dir).run_async()
@@ -310,9 +318,16 @@ async def seed_accepted(index_dir: Path, root: Path):
     from mini_rag.haystack_pipeline.indexing import SourceIdentity
 
     assert isinstance(result["source_identity"], SourceIdentity)
+    identity = result["source_identity"]
     identity_path.write_text(
         json.dumps(
-            asdict(result["source_identity"]), default=lambda value: value.model_dump(mode="json")
+            {
+                "chunks_sha256": identity.chunks_sha256,
+                "embeddings_sha256": identity.embeddings_sha256,
+                "embedding_model": identity.embedding_model,
+                "embedding_dimension": identity.embedding_dimension,
+                "ingest_parameters": identity.ingest_parameters.model_dump(mode="json"),
+            }
         ),
         encoding="utf-8",
     )

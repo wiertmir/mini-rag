@@ -10,6 +10,7 @@ from haystack import Pipeline
 from haystack.components.writers import DocumentWriter
 from haystack.document_stores.in_memory import InMemoryDocumentStore
 from haystack.document_stores.types import DocumentStore, DuplicatePolicy
+from pydantic import BaseModel
 
 from mini_rag.haystack_pipeline.errors import DocumentIndexStaleError, DocumentStoreMismatchError
 from mini_rag.models import IngestManifestParameters
@@ -24,8 +25,7 @@ DEFAULT_HAYSTACK_STORE_PATH: Final[Path] = Path("index/haystack_store.json")
 DEFAULT_SOURCE_IDENTITY_PATH: Final[Path] = Path("index/haystack_source_identity.json")
 
 
-@dataclass(frozen=True)
-class SourceIdentity:
+class SourceIdentity(BaseModel):
     chunks_sha256: str
     embeddings_sha256: str
     embedding_model: str
@@ -68,7 +68,7 @@ class DocumentImportResult:
     store: DocumentStore
     source_identity: SourceIdentity
     documents_written: int
-    final_doc_numner: int
+    final_doc_number: int
 
 
 async def import_index_data_async(
@@ -168,24 +168,26 @@ def save_document_data(
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
     identity_path: Path = DEFAULT_SOURCE_IDENTITY_PATH,
 ):
-    tmp_dir = Path(tempfile.gettempdir())
+    with tempfile.TemporaryDirectory(dir=document_path.parent) as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
 
-    document_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_doc_path = tmp_dir / document_path.name
-    logger.debug("Saving store documents to {}", tmp_doc_path)
-    store.save_to_disk(str(tmp_doc_path))
+        tmp_doc_path = tmp_dir / document_path.name
+        logger.debug("Saving store documents to {}", tmp_doc_path)
+        store.save_to_disk(str(tmp_doc_path))
 
-    identity_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_identity_path = tmp_dir / identity_path.name
-    logger.debug("Saving source identity to {}", tmp_identity_path)
+        tmp_identity_path = tmp_dir / identity_path.name
+        logger.debug("Saving source identity to {}", tmp_identity_path)
 
-    with open(tmp_identity_path, mode="w", encoding="utf-8") as source_identity_file:
-        json.dump(source_identity, source_identity_file, indent=2)
+        with open(tmp_identity_path, mode="w", encoding="utf-8") as source_identity_file:
+            json.dump(source_identity.model_dump(mode="json"), source_identity_file, indent=2)
 
-    logger.info("Saving store documents to {}", document_path)
-    tmp_doc_path.replace(document_path)
-    logger.info("Saving source identity to {}", identity_path)
-    tmp_identity_path.replace(identity_path)
+        logger.info("Saving store documents to {}", document_path)
+        document_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_doc_path.replace(document_path)
+
+        logger.info("Saving source identity to {}", identity_path)
+        identity_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_identity_path.replace(identity_path)
 
 
 def build_indexing_pipeline(

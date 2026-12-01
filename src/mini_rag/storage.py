@@ -79,11 +79,18 @@ async def load_embeddings_and_manifest_async(
 
     chunks_path = chunks_path or manifest.chunks_path
     chunks_sha = calculate_file_sha(chunks_path)
-
     if chunks_sha != manifest.chunks_sha256:
-        raise StaleIndexError("Stale index, re-run embed")
+        raise StaleIndexError(
+            "Stale index. Chunks file SHA256 doesn't match value stored in manifest. Re-run embed"
+        )
 
     embeddings_path = index_dir / EMBEDDINGS_FILENAME
+    embeddings_sha = calculate_file_sha(embeddings_path)
+    if embeddings_sha != manifest.embeddings_sha256:
+        raise StaleIndexError(
+            "Stale index. Embeddings numpy's matrix SHA256 doesn't match value stored in manifest. Re-run embed"
+        )
+
     logger.info("Loading normalized embeddings from {}", embeddings_path)
     embeddings: NDArray[np.float32] = np.load(embeddings_path)
 

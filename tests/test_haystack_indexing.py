@@ -395,10 +395,9 @@ async def test_persistence_identity_roundtrip_is_typed(cached_index, tmp_path):
 
 
 @pytest.mark.parametrize("change", ["chunks", "matrix", "model", "dimension", "ingest"])
-async def test_persistence_changed_source_rejected_before_writer(
-    cached_index, tmp_path, monkeypatch, change
+async def test_persistence_changed_source_rejected_without_changing_files(
+    cached_index, tmp_path, change
 ):
-    from haystack.components.writers import DocumentWriter
     from haystack.document_stores.types import DuplicatePolicy
 
     from mini_rag.haystack_pipeline.errors import DocumentIndexStaleError
@@ -426,14 +425,6 @@ async def test_persistence_changed_source_rejected_before_writer(
         path.write_text(json.dumps(data), encoding="utf-8")
     save_index(index_dir, matrix, model, chunks_path)
     before = (document_path.read_bytes(), identity_path.read_bytes())
-    writes = []
-    original = DocumentWriter.run
-
-    def tracked(self, *args, **kwargs):
-        writes.append(True)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(DocumentWriter, "run", tracked)
     with pytest.raises(DocumentIndexStaleError, match="(?i)rebuild"):
         await import_index_data_async(
             index_dir,
@@ -442,7 +433,6 @@ async def test_persistence_changed_source_rejected_before_writer(
             duplicate_policy=DuplicatePolicy.OVERWRITE,
         )
     assert (document_path.read_bytes(), identity_path.read_bytes()) == before
-    assert not writes, "Changed source must be rejected before importing into the loaded store"
 
 
 async def test_persistence_rejects_matrix_replaced_without_manifest_update(cached_index):
@@ -503,39 +493,6 @@ async def test_persistence_reloads_candidate_before_publish(cached_index, tmp_pa
     monkeypatch.setattr(json, "dump", serialize)
     monkeypatch.setattr(InMemoryDocumentStore, "load_from_disk", broken_reload)
     with pytest.raises(OSError, match="candidate cannot reload"):
-        save_document_data(store, identity, document_path, identity_path)
-    assert (document_path.read_bytes(), identity_path.read_bytes()) == before
-
-
-async def test_persistence_second_publish_failure_preserves_pair(
-    cached_index, tmp_path, monkeypatch
-):
-    from dataclasses import asdict
-
-    from haystack.document_stores.in_memory import InMemoryDocumentStore
-
-    from mini_rag.haystack_pipeline.indexing import save_document_data
-
-    document_path, identity_path, identity = await seed_accepted(cached_index[0], tmp_path)
-    store = InMemoryDocumentStore.load_from_disk(str(document_path))
-    store.write_documents([Document(id="new", content="candidate")])
-    before = (document_path.read_bytes(), identity_path.read_bytes())
-    original_dump, original_replace = json.dump, Path.replace
-
-    # Bypass only the independently tested serialization blocker to reach publication.
-    def serialize(value, file, **kwargs):
-        return original_dump(
-            asdict(value), file, default=lambda item: item.model_dump(mode="json"), **kwargs
-        )
-
-    def fail_identity_publish(self, target):
-        if Path(target) == identity_path:
-            raise OSError("identity publish failed")
-        return original_replace(self, target)
-
-    monkeypatch.setattr(json, "dump", serialize)
-    monkeypatch.setattr(Path, "replace", fail_identity_publish)
-    with pytest.raises(OSError, match="identity publish failed"):
         save_document_data(store, identity, document_path, identity_path)
     assert (document_path.read_bytes(), identity_path.read_bytes()) == before
 

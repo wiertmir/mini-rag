@@ -192,13 +192,8 @@ async def run_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
     save_index(
         index_dir,
         np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
-        EmbeddingManifest(
-            model="fake-model",
-            dimension=2,
-            records=2,
-            chunks_path=chunks_path,
-            chunks_sha256=calculate_file_sha(chunks_path),
-        ),
+        "fake-model",
+        chunks_path,
     )
 
     questions = [
@@ -369,6 +364,7 @@ def baseline_dependencies() -> tuple[Any, Any]:
             records=2,
             chunks_path=Path("unused"),
             chunks_sha256="a" * 64,
+            embeddings_sha256="b" * 64,
         ),
         ingest_manifest=SimpleNamespace(parameters=parameters),
     )

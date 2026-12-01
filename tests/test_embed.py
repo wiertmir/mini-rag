@@ -1,5 +1,4 @@
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -23,15 +22,10 @@ from mini_rag.storage import calculate_file_sha
 
 
 @pytest.fixture
-def embedding_manifest() -> EmbeddingManifest:
-    return EmbeddingManifest(
-        model="test-model",
-        dimension=2,
-        records=2,
-        chunks_path=Path("chunks.jsonl"),
-        chunks_sha256="a" * 64,
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-    )
+def chunks_path(tmp_path: Path) -> Path:
+    path = tmp_path / "chunks.jsonl"
+    path.write_text("test chunks", encoding="utf-8")
+    return path
 
 
 async def iter_embeddings(rows: list[list[float]]) -> AsyncIterator[list[float]]:
@@ -110,12 +104,10 @@ def test_normalize_reports_mixed_invalid_row_numbers() -> None:
         normalize(matrix)
 
 
-def test_save_index_matrix_round_trip(
-    tmp_path: Path, embedding_manifest: EmbeddingManifest
-) -> None:
+def test_save_index_matrix_round_trip(tmp_path: Path, chunks_path: Path) -> None:
     matrix = np.array([[0.6, 0.8], [-0.8, 0.6]], dtype=np.float32)
 
-    save_index(tmp_path, matrix, embedding_manifest)
+    save_index(tmp_path, matrix, "test-model", chunks_path)
     loaded = np.load(tmp_path / "embeddings.npy", allow_pickle=False)
 
     assert loaded.shape == matrix.shape
@@ -123,20 +115,24 @@ def test_save_index_matrix_round_trip(
     assert np.array_equal(loaded, matrix)
 
 
-def test_save_index_manifest_round_trip(
-    tmp_path: Path, embedding_manifest: EmbeddingManifest
-) -> None:
+def test_save_index_manifest_round_trip(tmp_path: Path, chunks_path: Path) -> None:
     matrix = np.array([[0.6, 0.8], [-0.8, 0.6]], dtype=np.float32)
 
-    save_index(tmp_path, matrix, embedding_manifest)
+    manifest = save_index(tmp_path, matrix, "test-model", chunks_path)
     file_text = (tmp_path / "embedding_manifest.json").read_text(encoding="utf-8")
 
-    assert EmbeddingManifest.model_validate_json(file_text) == embedding_manifest
+    loaded_manifest = EmbeddingManifest.model_validate_json(file_text)
+    assert loaded_manifest == manifest
+    assert loaded_manifest.model == "test-model"
+    assert loaded_manifest.dimension == matrix.shape[1]
+    assert loaded_manifest.records == matrix.shape[0]
+    assert loaded_manifest.chunks_path == chunks_path
+    assert loaded_manifest.chunks_sha256 == calculate_file_sha(chunks_path)
 
 
 def test_save_index_removes_old_manifest_before_writing_embeddings(
     tmp_path: Path,
-    embedding_manifest: EmbeddingManifest,
+    chunks_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     matrix = np.array([[0.6, 0.8], [-0.8, 0.6]], dtype=np.float32)
@@ -151,29 +147,29 @@ def test_save_index_removes_old_manifest_before_writing_embeddings(
     monkeypatch.setattr(np, "save", fail_save)
 
     with pytest.raises(OSError, match="Embedding write failed"):
-        save_index(tmp_path, matrix, embedding_manifest)
+        save_index(tmp_path, matrix, "test-model", chunks_path)
 
     assert not manifest_path.exists()
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float16", "int32", "complex64"])
 def test_save_index_rejects_non_float32_before_creating_output(
-    tmp_path: Path, embedding_manifest: EmbeddingManifest, dtype: str
+    tmp_path: Path, chunks_path: Path, dtype: str
 ) -> None:
     matrix = np.array([[1, 0], [0, 1]], dtype=dtype)
     output_dir = tmp_path / "index"
 
     with pytest.raises(TypeError, match=f"Expected float32 matrix, got {dtype}"):
-        save_index(output_dir, matrix, embedding_manifest)
+        save_index(output_dir, matrix, "test-model", chunks_path)
 
     assert not output_dir.exists()
 
 
 def test_save_index_rejects_float64_without_overwriting_files(
-    tmp_path: Path, embedding_manifest: EmbeddingManifest
+    tmp_path: Path, chunks_path: Path
 ) -> None:
     matrix = np.array([[0.6, 0.8], [-0.8, 0.6]], dtype=np.float32)
-    save_index(tmp_path, matrix, embedding_manifest)
+    save_index(tmp_path, matrix, "test-model", chunks_path)
     embeddings_path = tmp_path / "embeddings.npy"
     manifest_path = tmp_path / "embedding_manifest.json"
     original_embeddings = embeddings_path.read_bytes()
@@ -181,7 +177,7 @@ def test_save_index_rejects_float64_without_overwriting_files(
 
     with pytest.raises(TypeError, match="Expected float32 matrix, got float64"):
         # Deliberately violate the dtype contract to test runtime validation.
-        save_index(tmp_path, matrix.astype(np.float64), embedding_manifest)  # pyright: ignore[reportArgumentType]
+        save_index(tmp_path, matrix.astype(np.float64), "test-model", chunks_path)  # pyright: ignore[reportArgumentType]
 
     assert embeddings_path.read_bytes() == original_embeddings
     assert manifest_path.read_bytes() == original_manifest

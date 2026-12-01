@@ -219,6 +219,7 @@ def index_dir(tmp_path: Path, chunks_file: Path) -> Path:
         records=3,
         chunks_path=chunks_file,
         chunks_sha256=calculate_file_sha(chunks_file),
+        embeddings_sha256="0" * 64,
     )
     (index / "embedding_manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
     return index

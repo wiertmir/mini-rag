@@ -156,6 +156,10 @@ class EmbeddingManifest(BaseModel):
         pattern=r"^[0-9a-fA-F]{64}$",
         description="Detects a stale index after re-ingest",
     )
+    embeddings_sha256: str = Field(
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="Detects a stale index after re-ingest",
+    )
     created_at: AwareDatetime = Field(
         default_factory=lambda: datetime.now().astimezone(),
         description="Creation time with zone offset",

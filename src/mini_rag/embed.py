@@ -184,15 +184,7 @@ async def run_embed_async(
     except EmptyInputData:
         raise EmptyInputData(f"There are no embeddings in {config.chunks}")
 
-    manifest = EmbeddingManifest(
-        model=config.embedding_model,
-        dimension=embeddings.shape[1],
-        records=embeddings.shape[0],
-        chunks_path=config.chunks,
-        chunks_sha256=chunks_sha,
-    )
-
-    save_index(config.output_dir, embeddings, manifest)
+    manifest = save_index(config.output_dir, embeddings, config.embedding_model, config.chunks)
 
     return (EmbeddingStatus.REBUILT, manifest)
 

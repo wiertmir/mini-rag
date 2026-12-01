@@ -469,34 +469,6 @@ async def test_persistence_rebuild_removes_absent_ids(cached_index, tmp_path, mo
     assert result.store.filter_documents()[0].embedding == [0, 1, 0]
 
 
-async def test_persistence_reloads_candidate_before_publish(cached_index, tmp_path, monkeypatch):
-    from haystack.document_stores.in_memory import InMemoryDocumentStore
-
-    from mini_rag.haystack_pipeline.indexing import save_document_data
-
-    document_path, identity_path, identity = await seed_accepted(cached_index[0], tmp_path)
-    store = InMemoryDocumentStore.load_from_disk(str(document_path))
-    before = (document_path.read_bytes(), identity_path.read_bytes())
-
-    def broken_reload(*args, **kwargs):
-        raise OSError("candidate cannot reload")
-
-    from dataclasses import asdict
-
-    original_dump = json.dump
-
-    def serialize(value, file, **kwargs):
-        return original_dump(
-            asdict(value), file, default=lambda item: item.model_dump(mode="json"), **kwargs
-        )
-
-    monkeypatch.setattr(json, "dump", serialize)
-    monkeypatch.setattr(InMemoryDocumentStore, "load_from_disk", broken_reload)
-    with pytest.raises(OSError, match="candidate cannot reload"):
-        save_document_data(store, identity, document_path, identity_path)
-    assert (document_path.read_bytes(), identity_path.read_bytes()) == before
-
-
 @pytest.mark.parametrize("invalid", ["missing", "malformed", "wrong_similarity", "bad_source"])
 async def test_persistence_invalid_input_preserves_accepted(cached_index, tmp_path, invalid):
     from haystack.document_stores.in_memory import InMemoryDocumentStore

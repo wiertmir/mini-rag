@@ -400,6 +400,34 @@ python -m mini_rag.embed \
   --output-dir index/text-embedding-3-small
 ```
 
+### Import the index into the Haystack store
+
+```bash
+python -m mini_rag.haystack_pipeline.index_cli --rebuild
+```
+
+Copies the cached index (`--index-dir`, default `index/text-embedding-3-small`)
+into a Haystack document store. It makes no API calls. The store is saved to
+`--store-path` (default `index/haystack_store.json`), and a record of the
+source index it was built from goes to `--identity-path` (default
+`index/haystack_source_identity.json`). The command prints a Rich table with
+the source index, the store file, the number of documents written and the
+number of documents in the store.
+
+- Without `--rebuild` the saved store is loaded and the import runs again on
+  top of it. If the source index changed since the last import, the command
+  stops and asks for `--rebuild`; both saved files stay unchanged.
+- `--rebuild` starts from an empty store, so documents that are no longer in
+  the source index are dropped.
+- `--duplicate-policy` (`none`, `skip`, `overwrite`, `fail`; default
+  `overwrite`) decides what happens to a document whose ID is already in the
+  store. With `skip`, a repeated import writes 0 documents.
+- `--chunks` replaces the chunks file named in the index manifest.
+
+Settings can also come from a `[haystack_index]` table in `config.toml`;
+command-line flags win over it. Import and file errors appear in red on stderr
+and exit with status 1; wrong arguments exit with status 2.
+
 ### Search the documents
 
 ```bash

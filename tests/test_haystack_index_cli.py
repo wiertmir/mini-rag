@@ -2,14 +2,16 @@
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
-import pytest_asyncio
 from haystack.document_stores.types import DuplicatePolicy
 
 import mini_rag
@@ -32,10 +34,13 @@ FLAGS = (
 )
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # Install after pytest creates the loop: Windows uses a loopback socketpair
-    # to initialize its event loop. The command itself still cannot connect.
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # main() starts its own event loop with asyncio.run. On Windows that loop
+    # connects a loopback socketpair, so loopback stays allowed; anything else fails.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv(CONFIG_FILE_ENV_VAR, raising=False)
     monkeypatch.setenv("COLUMNS", "200")
@@ -45,8 +50,16 @@ async def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def deny_network(*args: object, **kwargs: object) -> None:
         pytest.fail("Index import command attempted network access")
 
-    monkeypatch.setattr(socket.socket, "connect", deny_network)
-    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    def guard(real: Callable[[socket.socket, Any], Any]) -> Callable[[socket.socket, Any], Any]:
+        def connect(sock: socket.socket, address: Any) -> Any:
+            if isinstance(address, tuple) and address[0] in LOOPBACK:
+                return real(sock, address)
+            return deny_network()
+
+        return connect
+
+    monkeypatch.setattr(socket.socket, "connect", guard(socket.socket.connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", guard(socket.socket.connect_ex))
     monkeypatch.setattr(socket, "create_connection", deny_network)
     monkeypatch.setattr(socket, "getaddrinfo", deny_network)
 
@@ -115,7 +128,8 @@ def argv(paths: dict[str, Path], *extra: str) -> list[str]:
 def table_rows(out: str) -> dict[str, str]:
     rows = {}
     for line in out.splitlines():
-        cells = [cell.strip() for cell in line.strip("│┃|").split("│")]
+        # Rich falls back to ASCII borders when stdout is not UTF-8 (Windows pipes).
+        cells = [cell.strip() for cell in re.split(r"[│|]", line.strip().strip("│┃|"))]
         if len(cells) == 2 and cells[0]:
             rows[cells[0]] = cells[1]
     return rows

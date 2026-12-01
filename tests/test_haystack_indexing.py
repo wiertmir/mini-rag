@@ -101,6 +101,7 @@ async def test_cached_loader_preserves_documents_and_source_files(
     before = snapshot(tmp_path)
     result = await IndexLoader(index_dir).run_async()
     assert set(result) == {"documents", "source_identity"}
+    assert isinstance(result["documents"], list)
     assert_documents(result["documents"], chunks)
     assert snapshot(tmp_path) == before
 
@@ -113,7 +114,9 @@ async def test_explicit_chunks_override_replaces_stale_manifest_path(
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["chunks_path"] = str(chunks_path.parent / "missing.jsonl")
     path.write_text(json.dumps(manifest), encoding="utf-8")
-    assert_documents((await IndexLoader(index_dir, chunks_path).run_async())["documents"], chunks)
+    result = await IndexLoader(index_dir, chunks_path).run_async()
+    assert isinstance(result["documents"], list)
+    assert_documents(result["documents"], chunks)
 
 
 async def test_loader_exposes_documents_in_async_pipeline(
@@ -194,7 +197,10 @@ async def test_indexing_factory_only_builds_with_supplied_dependencies(
     pipeline = build_indexing_pipeline(loader, store, DuplicatePolicy.SKIP)
     assert isinstance(pipeline, Pipeline)
     assert pipeline.get_component("vector_loader") is loader
+    from haystack.components.writers import DocumentWriter
+
     writer = pipeline.get_component("doc_writer")
+    assert isinstance(writer, DocumentWriter)
     assert writer.document_store is store
     assert writer.policy is DuplicatePolicy.SKIP
     assert store.count_documents() == 0
@@ -234,6 +240,7 @@ async def test_indexing_preserves_cached_documents_and_repeat_write_counts(
             stored = by_id[chunk.chunk_id]
             assert stored.content == chunk.text
             assert stored.meta == chunk.model_dump(mode="json", exclude={"text"})
+            assert stored.embedding is not None
             np.testing.assert_allclose(stored.embedding, row, rtol=0, atol=1e-7)
         # Non-unit vectors distinguish raw cosine from dot product and catch row swaps.
         assert store.embedding_similarity_function == "cosine"
@@ -285,3 +292,281 @@ async def test_indexing_rejects_invalid_cache_before_writing(
         await pipeline.run_async({})
     assert isinstance(error.value.__cause__, FileNotFoundError)
     assert store.filter_documents() == [existing]
+
+
+# Persistence contracts for #88. Seed accepted state independently of the saver
+# so its serialization failure does not hide defects in reload/rebuild paths.
+async def seed_accepted(index_dir: Path, root: Path):
+    from dataclasses import asdict
+
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+
+    result = await IndexLoader(index_dir).run_async()
+    store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
+    assert isinstance(result["documents"], list)
+    store.write_documents(result["documents"])
+    document_path, identity_path = root / "store.json", root / "identity.json"
+    store.save_to_disk(str(document_path))
+    from mini_rag.haystack_pipeline.indexing import SourceIdentity
+
+    assert isinstance(result["source_identity"], SourceIdentity)
+    identity_path.write_text(
+        json.dumps(
+            asdict(result["source_identity"]), default=lambda value: value.model_dump(mode="json")
+        ),
+        encoding="utf-8",
+    )
+    return document_path, identity_path, result["source_identity"]
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+async def test_persistence_initial_import(cached_index, tmp_path, rebuild):
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.indexing import import_index_data_async, load_document_data
+
+    index_dir, _, chunks = cached_index
+    document_path, identity_path = tmp_path / "new.json", tmp_path / "new.identity.json"
+    result = await import_index_data_async(
+        index_dir,
+        document_path=document_path,
+        identity_path=identity_path,
+        duplicate_policy=DuplicatePolicy.OVERWRITE,
+        rebuild=rebuild,
+    )
+    assert result.documents_written == 2
+    assert_documents(result.store.filter_documents(), chunks)
+    loaded = load_document_data(document_path, identity_path)
+    assert_documents(loaded.store.filter_documents(), chunks)
+    assert loaded.source_identity == result.source_identity
+    assert loaded.store.embedding_similarity_function == "cosine"
+
+
+async def test_persistence_second_process_loads_before_reimport(cached_index, tmp_path):
+    import asyncio
+    import os
+    import subprocess
+    import sys
+
+    index_dir, _, _ = cached_index
+    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    script = """
+import asyncio, sys
+from pathlib import Path
+from haystack.document_stores.types import DuplicatePolicy
+from mini_rag.haystack_pipeline import indexing
+original = indexing.load_document_data
+calls = []
+def tracked(*args, **kwargs):
+    value = original(*args, **kwargs)
+    assert value.store.count_documents() == 2
+    calls.append(value.store)
+    return value
+indexing.load_document_data = tracked
+result = asyncio.run(indexing.import_index_data_async(
+    Path(sys.argv[1]), document_path=Path(sys.argv[2]), identity_path=Path(sys.argv[3]),
+    duplicate_policy=DuplicatePolicy.SKIP))
+assert calls and result.store is calls[0]
+assert result.documents_written == 0
+assert result.store.count_documents() == 2
+"""
+    env = {**os.environ, "HAYSTACK_TELEMETRY_ENABLED": "false", "DD_TRACE_ENABLED": "false"}
+    env.pop("OPENAI_API_KEY", None)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", script, str(index_dir), str(document_path), str(identity_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+async def test_persistence_identity_roundtrip_is_typed(cached_index, tmp_path):
+    from mini_rag.haystack_pipeline.indexing import load_document_data
+    from mini_rag.models import IngestManifestParameters
+
+    document_path, identity_path, expected = await seed_accepted(cached_index[0], tmp_path)
+    actual = load_document_data(document_path, identity_path).source_identity
+    assert isinstance(actual.ingest_parameters, IngestManifestParameters)
+    assert actual == expected
+
+
+@pytest.mark.parametrize("change", ["chunks", "matrix", "model", "dimension", "ingest"])
+async def test_persistence_changed_source_rejected_before_writer(
+    cached_index, tmp_path, monkeypatch, change
+):
+    from haystack.components.writers import DocumentWriter
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.errors import DocumentIndexStaleError
+    from mini_rag.haystack_pipeline.indexing import import_index_data_async
+
+    index_dir, chunks_path, chunks = cached_index
+    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    matrix = np.eye(2, 3, dtype=np.float32)
+    model = "offline-fixture"
+    if change == "chunks":
+        chunks[0] = chunks[0].model_copy(update={"text": "changed"})
+        chunks_path.write_text(
+            "".join(c.model_dump_json() + "\n" for c in chunks), encoding="utf-8"
+        )
+    elif change == "matrix":
+        matrix[0] = [0, 0, 1]
+    elif change == "model":
+        model = "different-model"
+    elif change == "dimension":
+        matrix = np.eye(2, 4, dtype=np.float32)
+    else:
+        path = chunks_path.with_name("ingest_manifest_fixture.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["parameters"]["chunk_size"] = 700
+        path.write_text(json.dumps(data), encoding="utf-8")
+    save_index(index_dir, matrix, model, chunks_path)
+    before = (document_path.read_bytes(), identity_path.read_bytes())
+    writes = []
+    original = DocumentWriter.run
+
+    def tracked(self, *args, **kwargs):
+        writes.append(True)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(DocumentWriter, "run", tracked)
+    with pytest.raises(DocumentIndexStaleError, match="(?i)rebuild"):
+        await import_index_data_async(
+            index_dir,
+            document_path=document_path,
+            identity_path=identity_path,
+            duplicate_policy=DuplicatePolicy.OVERWRITE,
+        )
+    assert (document_path.read_bytes(), identity_path.read_bytes()) == before
+    assert not writes, "Changed source must be rejected before importing into the loaded store"
+
+
+async def test_persistence_rejects_matrix_replaced_without_manifest_update(cached_index):
+    from mini_rag.errors import StaleIndexError
+
+    index_dir, _, _ = cached_index
+    np.save(index_dir / "embeddings.npy", np.array([[0, 0, 1], [0, 1, 0]], dtype=np.float32))
+    with pytest.raises(StaleIndexError):
+        await IndexLoader(index_dir).run_async()
+
+
+async def test_persistence_rebuild_removes_absent_ids(cached_index, tmp_path, monkeypatch):
+    from haystack.document_stores.types import DuplicatePolicy
+    from openai import AsyncOpenAI
+
+    from mini_rag.haystack_pipeline.indexing import import_index_data_async
+
+    def deny_api(*args, **kwargs):
+        pytest.fail("Rebuild must reuse cached vectors")
+
+    monkeypatch.setattr(AsyncOpenAI, "__init__", deny_api)
+    index_dir, chunks_path, chunks = cached_index
+    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    chunks_path.write_text(chunks[1].model_dump_json() + "\n", encoding="utf-8")
+    save_index(index_dir, np.array([[0, 1, 0]], dtype=np.float32), "offline-fixture", chunks_path)
+    result = await import_index_data_async(
+        index_dir,
+        document_path=document_path,
+        identity_path=identity_path,
+        duplicate_policy=DuplicatePolicy.OVERWRITE,
+        rebuild=True,
+    )
+    assert [doc.id for doc in result.store.filter_documents()] == [chunks[1].chunk_id]
+    assert result.store.filter_documents()[0].embedding == [0, 1, 0]
+
+
+async def test_persistence_reloads_candidate_before_publish(cached_index, tmp_path, monkeypatch):
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+
+    from mini_rag.haystack_pipeline.indexing import save_document_data
+
+    document_path, identity_path, identity = await seed_accepted(cached_index[0], tmp_path)
+    store = InMemoryDocumentStore.load_from_disk(str(document_path))
+    before = (document_path.read_bytes(), identity_path.read_bytes())
+
+    def broken_reload(*args, **kwargs):
+        raise OSError("candidate cannot reload")
+
+    from dataclasses import asdict
+
+    original_dump = json.dump
+
+    def serialize(value, file, **kwargs):
+        return original_dump(
+            asdict(value), file, default=lambda item: item.model_dump(mode="json"), **kwargs
+        )
+
+    monkeypatch.setattr(json, "dump", serialize)
+    monkeypatch.setattr(InMemoryDocumentStore, "load_from_disk", broken_reload)
+    with pytest.raises(OSError, match="candidate cannot reload"):
+        save_document_data(store, identity, document_path, identity_path)
+    assert (document_path.read_bytes(), identity_path.read_bytes()) == before
+
+
+async def test_persistence_second_publish_failure_preserves_pair(
+    cached_index, tmp_path, monkeypatch
+):
+    from dataclasses import asdict
+
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+
+    from mini_rag.haystack_pipeline.indexing import save_document_data
+
+    document_path, identity_path, identity = await seed_accepted(cached_index[0], tmp_path)
+    store = InMemoryDocumentStore.load_from_disk(str(document_path))
+    store.write_documents([Document(id="new", content="candidate")])
+    before = (document_path.read_bytes(), identity_path.read_bytes())
+    original_dump, original_replace = json.dump, Path.replace
+
+    # Bypass only the independently tested serialization blocker to reach publication.
+    def serialize(value, file, **kwargs):
+        return original_dump(
+            asdict(value), file, default=lambda item: item.model_dump(mode="json"), **kwargs
+        )
+
+    def fail_identity_publish(self, target):
+        if Path(target) == identity_path:
+            raise OSError("identity publish failed")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(json, "dump", serialize)
+    monkeypatch.setattr(Path, "replace", fail_identity_publish)
+    with pytest.raises(OSError, match="identity publish failed"):
+        save_document_data(store, identity, document_path, identity_path)
+    assert (document_path.read_bytes(), identity_path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("invalid", ["missing", "malformed", "wrong_similarity", "bad_source"])
+async def test_persistence_invalid_input_preserves_accepted(cached_index, tmp_path, invalid):
+    from haystack.document_stores.in_memory import InMemoryDocumentStore
+    from haystack.document_stores.types import DuplicatePolicy
+
+    from mini_rag.haystack_pipeline.indexing import import_index_data_async
+
+    index_dir, _, _ = cached_index
+    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    if invalid == "missing":
+        identity_path.unlink()
+    elif invalid == "malformed":
+        identity_path.write_text("not json", encoding="utf-8")
+    elif invalid == "wrong_similarity":
+        InMemoryDocumentStore(embedding_similarity_function="dot_product").save_to_disk(
+            str(document_path)
+        )
+    else:
+        (index_dir / "embeddings.npy").unlink()
+    before = snapshot(tmp_path)
+    from haystack.core.errors import PipelineRuntimeError
+
+    with pytest.raises((OSError, ValueError, PipelineRuntimeError)):
+        await import_index_data_async(
+            index_dir,
+            document_path=document_path,
+            identity_path=identity_path,
+            duplicate_policy=DuplicatePolicy.OVERWRITE,
+        )
+    assert snapshot(tmp_path) == before

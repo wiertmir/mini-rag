@@ -2,7 +2,7 @@ import json
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 import rich_struct.log
 from deepdiff import DeepDiff
@@ -10,57 +10,15 @@ from haystack import Pipeline
 from haystack.components.writers import DocumentWriter
 from haystack.document_stores.in_memory import InMemoryDocumentStore
 from haystack.document_stores.types import DocumentStore, DuplicatePolicy
-from pydantic import BaseModel
 
+from mini_rag.haystack_pipeline.components import IndexLoader, SourceIdentity
 from mini_rag.haystack_pipeline.errors import DocumentIndexStaleError, DocumentStoreMismatchError
-from mini_rag.models import IngestManifestParameters
-
-if TYPE_CHECKING:
-    from mini_rag.haystack_pipeline.components import IndexLoader
 
 logger = rich_struct.log.get_logger()
 
 
 DEFAULT_HAYSTACK_STORE_PATH: Final[Path] = Path("index/haystack_store.json")
 DEFAULT_SOURCE_IDENTITY_PATH: Final[Path] = Path("index/haystack_source_identity.json")
-
-
-class SourceIdentity(BaseModel):
-    chunks_sha256: str
-    embeddings_sha256: str
-    embedding_model: str
-    embedding_dimension: int
-    ingest_parameters: IngestManifestParameters
-
-    @classmethod
-    def from_json_data(cls, data: object) -> "SourceIdentity":
-        if not isinstance(data, dict):
-            raise ValueError("source identity: expected a JSON object")  # noqa: TRY004
-
-        string_fields = ("chunks_sha256", "embeddings_sha256", "embedding_model")
-        for field_name in string_fields:
-            if field_name not in data:
-                raise ValueError(f"{field_name}: required field is missing")
-            if not isinstance(data[field_name], str):
-                raise ValueError(f"{field_name}: expected a string")  # noqa: TRY004
-
-        if "embedding_dimension" not in data:
-            raise ValueError("embedding_dimension: required field is missing")
-        embedding_dimension = data["embedding_dimension"]
-        if (
-            isinstance(embedding_dimension, bool)
-            or not isinstance(embedding_dimension, int)
-            or embedding_dimension <= 0
-        ):
-            raise ValueError("embedding_dimension: expected a positive integer")
-
-        if "ingest_parameters" not in data:
-            raise ValueError("ingest_parameters: required field is missing")
-        ingest_parameters = data["ingest_parameters"]
-        if not isinstance(ingest_parameters, dict):
-            raise ValueError("ingest_parameters: expected a JSON object")  # noqa: TRY004
-
-        return cls(**data)
 
 
 @dataclass(frozen=True)
@@ -79,7 +37,6 @@ async def import_index_data_async(
     duplicate_policy: DuplicatePolicy = DuplicatePolicy.OVERWRITE,
     rebuild: bool = False,
 ) -> DocumentImportResult:
-    from mini_rag.haystack_pipeline.components import IndexLoader
 
     doc_store: InMemoryDocumentStore
     if rebuild or (not document_path.exists() and not identity_path.exists()):
@@ -93,11 +50,12 @@ async def import_index_data_async(
     if chunks_path is not None:
         logger.info("... and using chunks ovewrite from {}", chunks_path)
 
-    pipeline = build_indexing_pipeline(
-        IndexLoader(index_dir, chunks_path), doc_store, duplicate_policy
-    )
+    pipeline = build_indexing_pipeline(doc_store, duplicate_policy)
 
-    result = await pipeline.run_async(data={}, include_outputs_from={"vector_loader"})
+    result = await pipeline.run_async(
+        data={"vector_loader": {"index_dir": index_dir, "chunks_path": chunks_path}},
+        include_outputs_from={"vector_loader"},
+    )
 
     new_source_identity = result["vector_loader"]["source_identity"]
     documents = result["vector_loader"]["documents"]
@@ -194,15 +152,45 @@ def save_document_data(
 
 
 def build_indexing_pipeline(
-    loader: "IndexLoader", doc_store: DocumentStore, duplicate_policy: DuplicatePolicy
+    doc_store: DocumentStore, duplicate_policy: DuplicatePolicy
 ) -> Pipeline:
     pipeline = Pipeline()
 
     doc_writer = DocumentWriter(doc_store, duplicate_policy)
 
+    loader = IndexLoader()
+
     pipeline.add_component("vector_loader", loader)
     pipeline.add_component("doc_writer", doc_writer)
 
     pipeline.connect("vector_loader.documents", "doc_writer.documents")
+
+    return pipeline
+
+
+GRAPH_SIMILARITY_FUNC: Final = "cosine"
+GRAPH_INDEX: Final[str] = "mini-rag-indexing"
+GRAPH_SHARED: Final[bool] = False
+
+
+def save_indexing_graph(path: Path) -> None:
+    logger.info("Saving index graph to {}", path)
+
+    store = InMemoryDocumentStore(
+        embedding_similarity_function=GRAPH_SIMILARITY_FUNC, index=GRAPH_INDEX, shared=GRAPH_SHARED
+    )
+    pipeline = build_indexing_pipeline(store, DuplicatePolicy.OVERWRITE)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, mode="w", encoding="utf-8") as graph_file:
+        pipeline.dump(graph_file)
+
+
+def load_indexing_graph(path: Path) -> Pipeline:
+    with open(path, mode="r", encoding="utf-8") as graph_file:
+        pipeline = Pipeline.load(
+            graph_file, allowed_modules=["mini_rag.haystack_pipeline.components"], unsafe=False
+        )
 
     return pipeline

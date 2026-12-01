@@ -9,9 +9,9 @@ boundaries and the native alternatives we are not selecting for the first port.
 ### Implemented import component (#86)
 
 `IndexLoader` in `src/mini_rag/haystack_pipeline/components.py` now combines
-the planned loader and adapter roles. Construct it with `index_dir` and an
-optional `chunks_path`, then await `run_async()` to receive
-`{"documents": list[Document]}`. It also runs inside `Pipeline.run_async()`;
+the planned loader and adapter roles. Since #90 it has no constructor
+parameters: await `run_async(index_dir, chunks_path=None)` to receive
+`{"documents": list[Document], "source_identity": SourceIdentity}`. It also runs inside `Pipeline.run_async()`;
 its synchronous `run()` deliberately raises `NotImplementedError`.
 
 The component delegates validation to `storage.load_index_async`, preserves
@@ -182,10 +182,12 @@ claim measured parity from this documentation-only PR.
 
 ## Cached-index writer pipeline
 
-`build_indexing_pipeline` in `haystack_pipeline/indexing.py` receives an existing
-`IndexLoader`, a caller-owned document store and an explicit `DuplicatePolicy`.
-It returns an unexecuted Pipeline connecting `vector_loader.documents` to
-`doc_writer.documents`. The caller runs it with `await pipeline.run_async({})`
+`build_indexing_pipeline(doc_store, duplicate_policy)` in
+`haystack_pipeline/indexing.py` receives a caller-owned document store and an
+explicit `DuplicatePolicy`, and creates the `IndexLoader` itself. It returns an
+unexecuted Pipeline connecting `vector_loader.documents` to
+`doc_writer.documents`. The caller passes the source paths as run data,
+`await pipeline.run_async({"vector_loader": {"index_dir": ..., "chunks_path": ...}})`,
 and reads `result["doc_writer"]["documents_written"]`. Keep the same store object
 to inspect saved Documents or repeat an import.
 
@@ -198,3 +200,34 @@ For N distinct IDs, SKIP writes N then 0 on two unchanged imports; OVERWRITE
 writes N on both runs. Both leave N Documents in the same store. Neither policy
 removes old IDs absent from changed input. Persistence and changed-source
 handling remain a later step, not a feature of this factory.
+
+## Saved indexing graph (#90)
+
+`config/haystack-indexing.yaml` is the committed definition of the indexing
+graph: its two components, their settings and the connection. It holds no
+Documents, vectors or file paths; those stay in `index/haystack_store.json`
+and are passed as run data.
+
+- `save_indexing_graph(path)` builds the graph with a template store
+  (`InMemoryDocumentStore` with cosine similarity, `index="mini-rag-indexing"`,
+  `shared=False`) and `DuplicatePolicy.OVERWRITE`, and writes it with
+  `Pipeline.dump`. The fixed `index` keeps the file the same on every save; the
+  default would be a random UUID. `shared=False` gives every loaded graph its
+  own store; with the default `shared=True`, all stores with the same `index`
+  in one process share their Documents.
+- `load_indexing_graph(path)` reads it with `Pipeline.load`, allowing only
+  `mini_rag.haystack_pipeline.components` besides Haystack's own modules.
+  Any other module raises `DeserializationError`.
+- A loaded graph always starts with an empty store. The import command
+  therefore keeps building the graph in code, so that it can reuse the store
+  loaded from disk when `--rebuild` is not given.
+
+Regenerate the file after changing the graph:
+
+```bash
+python -c "from pathlib import Path; from mini_rag.haystack_pipeline.indexing import save_indexing_graph; save_indexing_graph(Path('config/haystack-indexing.yaml'))"
+```
+
+`tests/test_haystack_indexing_graph.py` fails if the committed file differs from
+what the code writes, and checks that a graph loaded in a new process imports the
+same Documents as the graph built in code.

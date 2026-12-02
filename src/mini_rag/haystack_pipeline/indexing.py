@@ -1,5 +1,8 @@
 import json
+import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -37,6 +40,7 @@ async def import_index_data_async(
     duplicate_policy: DuplicatePolicy = DuplicatePolicy.OVERWRITE,
     rebuild: bool = False,
 ) -> DocumentImportResult:
+    _ensure_distinct_output_paths(document_path, manifest_path)
 
     doc_store: InMemoryDocumentStore
 
@@ -143,26 +147,46 @@ def save_document_data(
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
     manifest_path: Path = DEFAULT_HAYSTACK_MANIFEST_PATH,
 ):
+    _ensure_distinct_output_paths(document_path, manifest_path)
+
     document_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(dir=document_path.parent) as tmp_dir_str:
-        tmp_dir = Path(tmp_dir_str)
-
-        tmp_doc_path = tmp_dir / document_path.name
+    with (
+        _temporary_sibling(document_path) as tmp_doc_path,
+        _temporary_sibling(manifest_path) as tmp_manifest_path,
+    ):
         logger.debug("Saving store documents to {}", tmp_doc_path)
         store.save_to_disk(str(tmp_doc_path))
 
-        tmp_manifest_path = tmp_dir / manifest_path.name
         logger.debug("Saving index run manifest to {}", tmp_manifest_path)
-
-        tmp_manifest_path.write_text(index_run_manifest.model_dump_json(indent=2))
+        tmp_manifest_path.write_text(index_run_manifest.model_dump_json(indent=2), encoding="utf-8")
 
         logger.info("Saving store documents to {}", document_path)
         tmp_doc_path.replace(document_path)
 
         logger.info("Saving index run manifest to {}", manifest_path)
         tmp_manifest_path.replace(manifest_path)
+
+
+def _ensure_distinct_output_paths(document_path: Path, manifest_path: Path) -> None:
+    if os.path.normcase(document_path.resolve()) == os.path.normcase(manifest_path.resolve()):
+        raise ValueError(
+            f"Store path and manifest path must be different files, both are {document_path}"
+        )
+
+
+@contextmanager
+def _temporary_sibling(target: Path) -> Iterator[Path]:
+    # Staging next to the target keeps the final replace on one filesystem
+    # and keeps same-named targets in different folders from colliding.
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        yield tmp_path
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def build_indexing_pipeline(

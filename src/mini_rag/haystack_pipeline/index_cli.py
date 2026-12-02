@@ -85,6 +85,7 @@ async def _run_async(argv: Sequence[str] | None = None) -> None:
     table.add_row("Store file", str(config.store_path))
     table.add_row("Documents written", str(result.documents_written))
     table.add_row("Documents in store", str(result.final_doc_number))
+    table.add_row("Manifest file", str(config.manifest_path))
     Console().print(table)
 
 

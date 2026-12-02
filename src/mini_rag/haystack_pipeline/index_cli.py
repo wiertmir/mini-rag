@@ -16,8 +16,8 @@ from rich.table import Table
 
 from mini_rag.config import DEFAULT_EMBEDDING_MODEL, Config, HelpFormatter, load_config
 from mini_rag.haystack_pipeline.indexing import (
+    DEFAULT_HAYSTACK_MANIFEST_PATH,
     DEFAULT_HAYSTACK_STORE_PATH,
-    DEFAULT_SOURCE_IDENTITY_PATH,
     import_index_data_async,
 )
 from mini_rag.helpers import ErrorHandler
@@ -39,16 +39,16 @@ class HaystackIndexConfig(Config):
         default=DEFAULT_HAYSTACK_STORE_PATH,
         description="The file where the content of Haystack document store is stored",
     )
-    identity_path: Path = Field(
-        default=DEFAULT_SOURCE_IDENTITY_PATH,
-        description="File recording the source index the store was built from",
+    manifest_path: Path = Field(
+        default=DEFAULT_HAYSTACK_MANIFEST_PATH,
+        description="File used to read and save the import manifest",
     )
     duplicate_policy: DuplicatePolicy = Field(
         default=DuplicatePolicy.OVERWRITE,
         description="How to behave when importing chunks with already existing ids",
     )
     rebuild: CliImplicitFlag[bool] = Field(
-        default=False, description="If true, import would overwrite existing documents"
+        default=False, description="Start from an empty store instead of reusing the saved one"
     )
 
 
@@ -71,7 +71,7 @@ async def _run_async(argv: Sequence[str] | None = None) -> None:
             index_dir=config.index_dir,
             chunks_path=config.chunks,
             document_path=config.store_path,
-            identity_path=config.identity_path,
+            manifest_path=config.manifest_path,
             duplicate_policy=config.duplicate_policy,
             rebuild=config.rebuild,
         )
@@ -85,6 +85,7 @@ async def _run_async(argv: Sequence[str] | None = None) -> None:
     table.add_row("Store file", str(config.store_path))
     table.add_row("Documents written", str(result.documents_written))
     table.add_row("Documents in store", str(result.final_doc_number))
+    table.add_row("Manifest file", str(config.manifest_path))
     Console().print(table)
 
 

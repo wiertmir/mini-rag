@@ -1,10 +1,14 @@
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
+import haystack
 import numpy as np
 from haystack import Document, Pipeline, component
-from pydantic import BaseModel
+from haystack.document_stores.types import DuplicatePolicy
+from pydantic import AwareDatetime, BaseModel, Field
 from rich_struct import print_obj
 
 from mini_rag.haystack_pipeline.errors import SourceIndexCorruptedError
@@ -13,41 +17,27 @@ from mini_rag.storage import load_index_async
 
 
 class SourceIdentity(BaseModel):
-    chunks_sha256: str
-    embeddings_sha256: str
-    embedding_model: str
-    embedding_dimension: int
+    chunks_sha256: str = Field(strict=True)
+    embeddings_sha256: str = Field(strict=True)
+    embedding_model: str = Field(strict=True)
+    embedding_dimension: int = Field(strict=True, gt=0)
     ingest_parameters: IngestManifestParameters
 
-    @classmethod
-    def from_json_data(cls, data: object) -> "SourceIdentity":
-        if not isinstance(data, dict):
-            raise ValueError("source identity: expected a JSON object")  # noqa: TRY004
 
-        string_fields = ("chunks_sha256", "embeddings_sha256", "embedding_model")
-        for field_name in string_fields:
-            if field_name not in data:
-                raise ValueError(f"{field_name}: required field is missing")
-            if not isinstance(data[field_name], str):
-                raise ValueError(f"{field_name}: expected a string")  # noqa: TRY004
-
-        if "embedding_dimension" not in data:
-            raise ValueError("embedding_dimension: required field is missing")
-        embedding_dimension = data["embedding_dimension"]
-        if (
-            isinstance(embedding_dimension, bool)
-            or not isinstance(embedding_dimension, int)
-            or embedding_dimension <= 0
-        ):
-            raise ValueError("embedding_dimension: expected a positive integer")
-
-        if "ingest_parameters" not in data:
-            raise ValueError("ingest_parameters: required field is missing")
-        ingest_parameters = data["ingest_parameters"]
-        if not isinstance(ingest_parameters, dict):
-            raise ValueError("ingest_parameters: expected a JSON object")  # noqa: TRY004
-
-        return cls(**data)
+class IndexRunManifest(BaseModel):
+    schema_version: Literal[1] = 1
+    created_at: AwareDatetime = Field(
+        default_factory=lambda: datetime.now().astimezone(),
+        description="Creation time with zone offset",
+    )
+    haystack_version: str = haystack.__version__  # pyright: ignore[reportPrivateImportUsage]
+    index_dir: Path
+    store_path: Path
+    duplicate_policy: DuplicatePolicy
+    rebuild: bool
+    source_identity: SourceIdentity
+    documents_written: int
+    documents_in_store: int
 
 
 @component

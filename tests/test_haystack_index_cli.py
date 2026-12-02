@@ -153,6 +153,7 @@ def test_help_lists_all_six_flags_with_defaults(capsys: pytest.CaptureFixture[st
     assert "python -m mini_rag.haystack_pipeline.index_cli" in out
     for flag in FLAGS:
         assert flag in out
+    assert "--identity-path" not in out
     assert "--no-rebuild" in out
     assert "overwrite" in out.lower()
 
@@ -168,16 +169,17 @@ def test_defaults_match_the_card() -> None:
     assert config.rebuild is False
 
 
-def test_first_import_prints_four_rows_and_writes_store(
+def test_first_import_prints_five_rows_and_writes_store(
     paths: dict[str, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
     rows = run_ok(paths, capsys, "--rebuild")
 
-    assert list(rows)[-4:] == [
+    assert list(rows)[-5:] == [
         "Source index",
         "Store file",
         "Documents written",
         "Documents in store",
+        "Manifest file",
     ]
     assert rows["Source index"] == str(paths["index"])
     assert rows["Store file"] == str(paths["store"])
@@ -337,3 +339,55 @@ def test_python_m_runs_twice_in_a_row(paths: dict[str, Path], tmp_path: Path) ->
         assert done.returncode == 0, done.stderr
         rows = table_rows(done.stdout)
         assert rows["Documents in store"] == "2"
+
+
+def test_manifest_records_import_settings_and_result(paths, capsys):
+    legacy = paths["store"].with_name("haystack_source_identity.json")
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"legacy")
+    run_ok(paths, capsys, "--rebuild")
+    manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == 1
+    assert manifest["index_dir"] == str(paths["index"])
+    assert manifest["store_path"] == str(paths["store"])
+    assert manifest["duplicate_policy"] == "overwrite"
+    assert manifest["rebuild"] is True
+    assert manifest["documents_written"] == manifest["documents_in_store"] == 2
+    assert manifest["source_identity"]["embedding_dimension"] == 3
+    assert legacy.read_bytes() == b"legacy"
+
+
+def test_equal_output_paths_rejected_without_overwriting_store(paths, capsys):
+    run_ok(paths, capsys)
+    before = paths["store"].read_bytes()
+    aliased = {**paths, "manifest": paths["store"]}
+    with pytest.raises(SystemExit) as caught:
+        main(argv(aliased, "--rebuild"))
+    assert caught.value.code == 1
+    err = capsys.readouterr().err
+    assert paths["store"].read_bytes() == before
+    assert "ValueError" in err
+
+
+def test_separate_output_directories_allow_same_filename(paths, capsys, tmp_path):
+    paths["manifest"] = tmp_path / "metadata" / paths["store"].name
+    run_ok(paths, capsys, "--rebuild")
+    run_ok(paths, capsys)
+
+
+def test_manifest_staging_error_preserves_both_outputs(paths, capsys, monkeypatch):
+    run_ok(paths, capsys)
+    before = (paths["store"].read_bytes(), paths["manifest"].read_bytes())
+    from mini_rag.haystack_pipeline.components import IndexRunManifest
+
+    def fail_manifest_serialization(*args, **kwargs):
+        raise OSError("manifest staging failed")
+
+    monkeypatch.setattr(IndexRunManifest, "model_dump_json", fail_manifest_serialization)
+    with pytest.raises(SystemExit) as caught:
+        main(argv(paths, "--rebuild"))
+    assert caught.value.code == 1
+    captured = capsys.readouterr()
+    assert "manifest staging failed" in captured.err
+    assert not table_rows(captured.out)
+    assert (paths["store"].read_bytes(), paths["manifest"].read_bytes()) == before

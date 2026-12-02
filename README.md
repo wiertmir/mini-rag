@@ -408,11 +408,15 @@ python -m mini_rag.haystack_pipeline.index_cli --rebuild
 
 Copies the cached index (`--index-dir`, default `index/text-embedding-3-small`)
 into a Haystack document store. It makes no API calls. The store is saved to
-`--store-path` (default `index/haystack_store.json`), and a record of the
-source index it was built from goes to `--identity-path` (default
-`index/haystack_source_identity.json`). The command prints a Rich table with
-the source index, the store file, the number of documents written and the
-number of documents in the store.
+`--store-path` (default `index/haystack_store.json`). The import manifest is saved
+to `--manifest-path` (default `index/haystack_manifest.json`). It records the
+creation time, schema and Haystack versions, source and store paths, duplicate
+policy, rebuild flag, document counts, and the source identity (hashes, model,
+dimension, and ingest parameters).
+
+The manifest replaces the old source identity file. To switch formats, run once
+with `--rebuild` and remove the old identity file manually if it still exists.
+Keep the cached chunks and vectors; they are reused.
 
 - Without `--rebuild` the saved store is loaded and the import runs again on
   top of it. If the source index changed since the last import, the command

@@ -6,19 +6,19 @@ from typing import Final
 
 import rich_struct.log
 from deepdiff import DeepDiff
-from haystack import Pipeline
+from haystack import Document, Pipeline
 from haystack.components.writers import DocumentWriter
 from haystack.document_stores.in_memory import InMemoryDocumentStore
 from haystack.document_stores.types import DocumentStore, DuplicatePolicy
 
-from mini_rag.haystack_pipeline.components import IndexLoader, SourceIdentity
+from mini_rag.haystack_pipeline.components import IndexLoader, IndexRunManifest, SourceIdentity
 from mini_rag.haystack_pipeline.errors import DocumentIndexStaleError, DocumentStoreMismatchError
 
 logger = rich_struct.log.get_logger()
 
 
 DEFAULT_HAYSTACK_STORE_PATH: Final[Path] = Path("index/haystack_store.json")
-DEFAULT_SOURCE_IDENTITY_PATH: Final[Path] = Path("index/haystack_source_identity.json")
+DEFAULT_HAYSTACK_MANIFEST_PATH: Final[Path] = Path("index/haystack_manifest.json")
 
 
 @dataclass(frozen=True)
@@ -33,18 +33,21 @@ async def import_index_data_async(
     index_dir: Path,
     chunks_path: Path | None = None,
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
-    identity_path: Path = DEFAULT_SOURCE_IDENTITY_PATH,
+    manifest_path: Path = DEFAULT_HAYSTACK_MANIFEST_PATH,
     duplicate_policy: DuplicatePolicy = DuplicatePolicy.OVERWRITE,
     rebuild: bool = False,
 ) -> DocumentImportResult:
 
     doc_store: InMemoryDocumentStore
-    if rebuild or (not document_path.exists() and not identity_path.exists()):
+
+    if rebuild or (not document_path.exists() and not manifest_path.exists()):
         logger.warning("Rebuilding new document store")
         doc_store = InMemoryDocumentStore(embedding_similarity_function="cosine")
-        source_identity = None
+        prev_index_run_manifest = None
     else:
-        doc_store, source_identity = load_document_data(document_path, identity_path).unpack()
+        doc_store, prev_index_run_manifest = load_document_data(
+            document_path, manifest_path
+        ).unpack()
 
     logger.info("Loading index/vector data from {}", index_dir)
     if chunks_path is not None:
@@ -57,12 +60,12 @@ async def import_index_data_async(
         include_outputs_from={"vector_loader"},
     )
 
-    new_source_identity = result["vector_loader"]["source_identity"]
-    documents = result["vector_loader"]["documents"]
-    documents_written = result["doc_writer"]["documents_written"]
+    new_source_identity: SourceIdentity = result["vector_loader"]["source_identity"]
+    documents: list[Document] = result["vector_loader"]["documents"]
+    documents_written: int = result["doc_writer"]["documents_written"]
 
-    if source_identity is not None:
-        diff = DeepDiff(source_identity, new_source_identity)
+    if prev_index_run_manifest is not None:
+        diff = DeepDiff(prev_index_run_manifest.source_identity, new_source_identity)
         if diff:
             raise DocumentIndexStaleError(
                 f"Saved source identity and new one differ. Plase REBUILD.\n{diff}"
@@ -86,25 +89,37 @@ async def import_index_data_async(
                     f"Document store {field} differs for document {document_id!r}"
                 )
 
-    save_document_data(doc_store, new_source_identity, document_path, identity_path)
+    index_run_manifest = IndexRunManifest(
+        index_dir=index_dir,
+        store_path=document_path,
+        duplicate_policy=duplicate_policy,
+        rebuild=rebuild,
+        source_identity=new_source_identity,
+        documents_written=documents_written,
+        documents_in_store=len(stored_documents),
+    )
+    save_document_data(doc_store, index_run_manifest, document_path, manifest_path)
 
     return DocumentImportResult(
-        doc_store, new_source_identity, documents_written, len(stored_documents)
+        store=doc_store,
+        source_identity=new_source_identity,
+        documents_written=documents_written,
+        final_doc_number=len(stored_documents),
     )
 
 
 @dataclass(frozen=True)
 class DocumentStoreData:
     store: InMemoryDocumentStore
-    source_identity: SourceIdentity
+    index_run_manifest: IndexRunManifest
 
-    def unpack(self) -> tuple[InMemoryDocumentStore, SourceIdentity]:
-        return self.store, self.source_identity
+    def unpack(self) -> tuple[InMemoryDocumentStore, IndexRunManifest]:
+        return self.store, self.index_run_manifest
 
 
 def load_document_data(
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
-    identity_path: Path = DEFAULT_SOURCE_IDENTITY_PATH,
+    manifest_path: Path = DEFAULT_HAYSTACK_MANIFEST_PATH,
 ) -> DocumentStoreData:
     logger.info("Loading document data from {}", document_path)
     store = InMemoryDocumentStore.load_from_disk(str(document_path))
@@ -114,22 +129,22 @@ def load_document_data(
             f"Expected store similarity 'cosine', got {store.embedding_similarity_function!r}"
         )
 
-    logger.info("Loading document source identity from {}", identity_path)
-    with open(identity_path, mode="r", encoding="utf-8") as identity_file:
-        data = json.load(identity_file)
-    source_identity = SourceIdentity.from_json_data(data)
+    logger.info("Loading run manifest from {}", manifest_path)
+    with open(manifest_path, mode="r", encoding="utf-8") as manifest_file:
+        data = json.load(manifest_file)
+    index_run_manifest = IndexRunManifest.model_validate(data)
 
-    return DocumentStoreData(store=store, source_identity=source_identity)
+    return DocumentStoreData(store=store, index_run_manifest=index_run_manifest)
 
 
 def save_document_data(
     store: InMemoryDocumentStore,
-    source_identity: SourceIdentity,
+    index_run_manifest: IndexRunManifest,
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
-    identity_path: Path = DEFAULT_SOURCE_IDENTITY_PATH,
+    manifest_path: Path = DEFAULT_HAYSTACK_MANIFEST_PATH,
 ):
     document_path.parent.mkdir(parents=True, exist_ok=True)
-    identity_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(dir=document_path.parent) as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
@@ -138,17 +153,16 @@ def save_document_data(
         logger.debug("Saving store documents to {}", tmp_doc_path)
         store.save_to_disk(str(tmp_doc_path))
 
-        tmp_identity_path = tmp_dir / identity_path.name
-        logger.debug("Saving source identity to {}", tmp_identity_path)
+        tmp_manifest_path = tmp_dir / manifest_path.name
+        logger.debug("Saving index run manifest to {}", tmp_manifest_path)
 
-        with open(tmp_identity_path, mode="w", encoding="utf-8") as source_identity_file:
-            json.dump(source_identity.model_dump(mode="json"), source_identity_file, indent=2)
+        tmp_manifest_path.write_text(index_run_manifest.model_dump_json(indent=2))
 
         logger.info("Saving store documents to {}", document_path)
         tmp_doc_path.replace(document_path)
 
-        logger.info("Saving source identity to {}", identity_path)
-        tmp_identity_path.replace(identity_path)
+        logger.info("Saving index run manifest to {}", manifest_path)
+        tmp_manifest_path.replace(manifest_path)
 
 
 def build_indexing_pipeline(

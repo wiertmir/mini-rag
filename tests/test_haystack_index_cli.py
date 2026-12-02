@@ -18,8 +18,8 @@ import mini_rag
 from mini_rag.config import CONFIG_FILE_ENV_VAR, load_config
 from mini_rag.haystack_pipeline.index_cli import HaystackIndexConfig, main
 from mini_rag.haystack_pipeline.indexing import (
+    DEFAULT_HAYSTACK_MANIFEST_PATH,
     DEFAULT_HAYSTACK_STORE_PATH,
-    DEFAULT_SOURCE_IDENTITY_PATH,
 )
 from mini_rag.models import Chunk
 from mini_rag.storage import save_index
@@ -28,7 +28,7 @@ FLAGS = (
     "--index-dir",
     "--chunks",
     "--store-path",
-    "--identity-path",
+    "--manifest-path",
     "--duplicate-policy",
     "--rebuild",
 )
@@ -109,7 +109,7 @@ def paths(tmp_path: Path) -> dict[str, Path]:
         "index": index_dir,
         "chunks": chunks_path,
         "store": tmp_path / "store" / "documents.json",
-        "identity": tmp_path / "store" / "identity.json",
+        "manifest": tmp_path / "store" / "manifest.json",
     }
 
 
@@ -119,8 +119,8 @@ def argv(paths: dict[str, Path], *extra: str) -> list[str]:
         str(paths["index"]),
         "--store-path",
         str(paths["store"]),
-        "--identity-path",
-        str(paths["identity"]),
+        "--manifest-path",
+        str(paths["manifest"]),
         *extra,
     ]
 
@@ -163,7 +163,7 @@ def test_defaults_match_the_card() -> None:
     assert config.index_dir == Path("index") / "text-embedding-3-small"
     assert config.chunks is None
     assert config.store_path == DEFAULT_HAYSTACK_STORE_PATH
-    assert config.identity_path == DEFAULT_SOURCE_IDENTITY_PATH
+    assert config.manifest_path == DEFAULT_HAYSTACK_MANIFEST_PATH
     assert config.duplicate_policy is DuplicatePolicy.OVERWRITE
     assert config.rebuild is False
 
@@ -184,7 +184,7 @@ def test_first_import_prints_four_rows_and_writes_store(
     assert rows["Documents written"] == "2"
     assert rows["Documents in store"] == "2"
     assert paths["store"].is_file()
-    assert paths["identity"].is_file()
+    assert paths["manifest"].is_file()
 
 
 def test_second_run_on_unchanged_source_succeeds(
@@ -239,7 +239,7 @@ def test_changed_source_without_rebuild_exits_1_and_keeps_files(
     paths: dict[str, Path], capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     run_ok(paths, capsys)
-    before = (paths["store"].read_bytes(), paths["identity"].read_bytes())
+    before = (paths["store"].read_bytes(), paths["manifest"].read_bytes())
     write_index(tmp_path, np.eye(2, 3, dtype=np.float32), text="Changed text")
 
     with pytest.raises(SystemExit) as caught:
@@ -249,7 +249,7 @@ def test_changed_source_without_rebuild_exits_1_and_keeps_files(
     err = capsys.readouterr().err
     assert "DocumentIndexStaleError" in err
     assert "Traceback" not in err
-    assert (paths["store"].read_bytes(), paths["identity"].read_bytes()) == before
+    assert (paths["store"].read_bytes(), paths["manifest"].read_bytes()) == before
 
 
 def test_rebuild_accepts_a_changed_source(
@@ -304,7 +304,7 @@ def test_flag_beats_config_toml_and_config_toml_beats_default(tmp_path: Path) ->
 
     assert from_toml.duplicate_policy is DuplicatePolicy.SKIP
     assert from_toml.store_path == Path("from_toml.json")
-    assert from_toml.identity_path == DEFAULT_SOURCE_IDENTITY_PATH
+    assert from_toml.manifest_path == DEFAULT_HAYSTACK_MANIFEST_PATH
     assert from_flag.duplicate_policy is DuplicatePolicy.FAIL
     assert from_flag.store_path == Path("from_toml.json")
 
@@ -317,13 +317,22 @@ def test_python_m_runs_twice_in_a_row(paths: dict[str, Path], tmp_path: Path) ->
         "HAYSTACK_TELEMETRY_ENABLED": "false",
         "DD_TRACE_ENABLED": "false",
         "COLUMNS": "200",
+        # Pin both ends to UTF-8; otherwise the locale codec (cp1252 on Windows)
+        # can fail on Rich box characters and leave stdout as None.
+        "PYTHONIOENCODING": "utf-8",
     }
     env.pop("OPENAI_API_KEY", None)
     command = [sys.executable, "-m", "mini_rag.haystack_pipeline.index_cli", *argv(paths)]
 
     for _ in range(2):
         done = subprocess.run(
-            command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120, check=False
+            command,
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
         )
         assert done.returncode == 0, done.stderr
         rows = table_rows(done.stdout)

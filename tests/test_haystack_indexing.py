@@ -312,25 +312,36 @@ async def seed_accepted(index_dir: Path, root: Path):
     store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
     assert isinstance(result["documents"], list)
     store.write_documents(result["documents"])
-    document_path, identity_path = root / "store.json", root / "identity.json"
+    document_path, manifest_path = root / "store.json", root / "manifest.json"
     store.save_to_disk(str(document_path))
     from mini_rag.haystack_pipeline.indexing import SourceIdentity
 
     assert isinstance(result["source_identity"], SourceIdentity)
     identity = result["source_identity"]
-    identity_path.write_text(
+    manifest_path.write_text(
         json.dumps(
             {
-                "chunks_sha256": identity.chunks_sha256,
-                "embeddings_sha256": identity.embeddings_sha256,
-                "embedding_model": identity.embedding_model,
-                "embedding_dimension": identity.embedding_dimension,
-                "ingest_parameters": identity.ingest_parameters.model_dump(mode="json"),
+                "schema_version": 1,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "haystack_version": "test",
+                "index_dir": str(index_dir),
+                "store_path": str(document_path),
+                "duplicate_policy": "overwrite",
+                "rebuild": True,
+                "source_identity": {
+                    "chunks_sha256": identity.chunks_sha256,
+                    "embeddings_sha256": identity.embeddings_sha256,
+                    "embedding_model": identity.embedding_model,
+                    "embedding_dimension": identity.embedding_dimension,
+                    "ingest_parameters": identity.ingest_parameters.model_dump(mode="json"),
+                },
+                "documents_written": len(result["documents"]),
+                "documents_in_store": len(result["documents"]),
             }
         ),
         encoding="utf-8",
     )
-    return document_path, identity_path, result["source_identity"]
+    return document_path, manifest_path, result["source_identity"]
 
 
 @pytest.mark.parametrize("rebuild", [False, True])
@@ -340,19 +351,19 @@ async def test_persistence_initial_import(cached_index, tmp_path, rebuild):
     from mini_rag.haystack_pipeline.indexing import import_index_data_async, load_document_data
 
     index_dir, _, chunks = cached_index
-    document_path, identity_path = tmp_path / "new.json", tmp_path / "new.identity.json"
+    document_path, manifest_path = tmp_path / "new.json", tmp_path / "new.manifest.json"
     result = await import_index_data_async(
         index_dir,
         document_path=document_path,
-        identity_path=identity_path,
+        manifest_path=manifest_path,
         duplicate_policy=DuplicatePolicy.OVERWRITE,
         rebuild=rebuild,
     )
     assert result.documents_written == 2
     assert_documents(result.store.filter_documents(), chunks)
-    loaded = load_document_data(document_path, identity_path)
+    loaded = load_document_data(document_path, manifest_path)
     assert_documents(loaded.store.filter_documents(), chunks)
-    assert loaded.source_identity == result.source_identity
+    assert loaded.index_run_manifest.source_identity == result.source_identity
     assert loaded.store.embedding_similarity_function == "cosine"
 
 
@@ -363,7 +374,7 @@ async def test_persistence_second_process_loads_before_reimport(cached_index, tm
     import sys
 
     index_dir, _, _ = cached_index
-    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    document_path, manifest_path, _ = await seed_accepted(index_dir, tmp_path)
     script = """
 import asyncio, sys
 from pathlib import Path
@@ -378,7 +389,7 @@ def tracked(*args, **kwargs):
     return value
 indexing.load_document_data = tracked
 result = asyncio.run(indexing.import_index_data_async(
-    Path(sys.argv[1]), document_path=Path(sys.argv[2]), identity_path=Path(sys.argv[3]),
+    Path(sys.argv[1]), document_path=Path(sys.argv[2]), manifest_path=Path(sys.argv[3]),
     duplicate_policy=DuplicatePolicy.SKIP))
 assert calls and result.store is calls[0]
 assert result.documents_written == 0
@@ -388,7 +399,7 @@ assert result.store.count_documents() == 2
     env.pop("OPENAI_API_KEY", None)
     result = await asyncio.to_thread(
         subprocess.run,
-        [sys.executable, "-c", script, str(index_dir), str(document_path), str(identity_path)],
+        [sys.executable, "-c", script, str(index_dir), str(document_path), str(manifest_path)],
         check=False,
         capture_output=True,
         text=True,
@@ -398,12 +409,12 @@ assert result.store.count_documents() == 2
     assert result.returncode == 0, result.stderr
 
 
-async def test_persistence_identity_roundtrip_is_typed(cached_index, tmp_path):
+async def test_persistence_manifest_roundtrip_is_typed(cached_index, tmp_path):
     from mini_rag.haystack_pipeline.indexing import load_document_data
     from mini_rag.models import IngestManifestParameters
 
-    document_path, identity_path, expected = await seed_accepted(cached_index[0], tmp_path)
-    actual = load_document_data(document_path, identity_path).source_identity
+    document_path, manifest_path, expected = await seed_accepted(cached_index[0], tmp_path)
+    actual = load_document_data(document_path, manifest_path).index_run_manifest.source_identity
     assert isinstance(actual.ingest_parameters, IngestManifestParameters)
     assert actual == expected
 
@@ -418,7 +429,7 @@ async def test_persistence_changed_source_rejected_without_changing_files(
     from mini_rag.haystack_pipeline.indexing import import_index_data_async
 
     index_dir, chunks_path, chunks = cached_index
-    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    document_path, manifest_path, _ = await seed_accepted(index_dir, tmp_path)
     matrix = np.eye(2, 3, dtype=np.float32)
     model = "offline-fixture"
     if change == "chunks":
@@ -438,15 +449,15 @@ async def test_persistence_changed_source_rejected_without_changing_files(
         data["parameters"]["chunk_size"] = 700
         path.write_text(json.dumps(data), encoding="utf-8")
     save_index(index_dir, matrix, model, chunks_path)
-    before = (document_path.read_bytes(), identity_path.read_bytes())
+    before = (document_path.read_bytes(), manifest_path.read_bytes())
     with pytest.raises(DocumentIndexStaleError, match="(?i)rebuild"):
         await import_index_data_async(
             index_dir,
             document_path=document_path,
-            identity_path=identity_path,
+            manifest_path=manifest_path,
             duplicate_policy=DuplicatePolicy.OVERWRITE,
         )
-    assert (document_path.read_bytes(), identity_path.read_bytes()) == before
+    assert (document_path.read_bytes(), manifest_path.read_bytes()) == before
 
 
 async def test_persistence_rejects_matrix_replaced_without_manifest_update(cached_index):
@@ -469,13 +480,13 @@ async def test_persistence_rebuild_removes_absent_ids(cached_index, tmp_path, mo
 
     monkeypatch.setattr(AsyncOpenAI, "__init__", deny_api)
     index_dir, chunks_path, chunks = cached_index
-    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    document_path, manifest_path, _ = await seed_accepted(index_dir, tmp_path)
     chunks_path.write_text(chunks[1].model_dump_json() + "\n", encoding="utf-8")
     save_index(index_dir, np.array([[0, 1, 0]], dtype=np.float32), "offline-fixture", chunks_path)
     result = await import_index_data_async(
         index_dir,
         document_path=document_path,
-        identity_path=identity_path,
+        manifest_path=manifest_path,
         duplicate_policy=DuplicatePolicy.OVERWRITE,
         rebuild=True,
     )
@@ -491,11 +502,11 @@ async def test_persistence_invalid_input_preserves_accepted(cached_index, tmp_pa
     from mini_rag.haystack_pipeline.indexing import import_index_data_async
 
     index_dir, _, _ = cached_index
-    document_path, identity_path, _ = await seed_accepted(index_dir, tmp_path)
+    document_path, manifest_path, _ = await seed_accepted(index_dir, tmp_path)
     if invalid == "missing":
-        identity_path.unlink()
+        manifest_path.unlink()
     elif invalid == "malformed":
-        identity_path.write_text("not json", encoding="utf-8")
+        manifest_path.write_text("not json", encoding="utf-8")
     elif invalid == "wrong_similarity":
         InMemoryDocumentStore(embedding_similarity_function="dot_product").save_to_disk(
             str(document_path)
@@ -509,7 +520,7 @@ async def test_persistence_invalid_input_preserves_accepted(cached_index, tmp_pa
         await import_index_data_async(
             index_dir,
             document_path=document_path,
-            identity_path=identity_path,
+            manifest_path=manifest_path,
             duplicate_policy=DuplicatePolicy.OVERWRITE,
         )
     assert snapshot(tmp_path) == before
@@ -520,21 +531,21 @@ async def test_persistence_creates_missing_destination_folders(cached_index, tmp
 
     index_dir, _, chunks = cached_index
     document_path = tmp_path / "new" / "store" / "store.json"
-    identity_path = tmp_path / "new" / "identity" / "identity.json"
+    manifest_path = tmp_path / "new" / "manifest" / "manifest.json"
     result = await import_index_data_async(
-        index_dir, document_path=document_path, identity_path=identity_path
+        index_dir, document_path=document_path, manifest_path=manifest_path
     )
     assert result.final_doc_number == len(chunks)
     # Only the two destination files remain; the temporary folder is gone.
     assert [p.name for p in document_path.parent.iterdir()] == ["store.json"]
-    assert [p.name for p in identity_path.parent.iterdir()] == ["identity.json"]
+    assert [p.name for p in manifest_path.parent.iterdir()] == ["manifest.json"]
 
 
 async def test_persistence_default_policy_allows_repeated_import(cached_index, tmp_path):
     from mini_rag.haystack_pipeline.indexing import import_index_data_async
 
     index_dir, _, chunks = cached_index
-    paths = {"document_path": tmp_path / "s.json", "identity_path": tmp_path / "i.json"}
+    paths = {"document_path": tmp_path / "s.json", "manifest_path": tmp_path / "i.json"}
     first = await import_index_data_async(index_dir, **paths)
     second = await import_index_data_async(index_dir, **paths)
     assert first.final_doc_number == second.final_doc_number == len(chunks)
@@ -546,9 +557,9 @@ async def test_persistence_similarity_error_names_the_saved_value(cached_index, 
 
     from mini_rag.haystack_pipeline.indexing import load_document_data
 
-    document_path, identity_path, _ = await seed_accepted(cached_index[0], tmp_path)
+    document_path, manifest_path, _ = await seed_accepted(cached_index[0], tmp_path)
     store = InMemoryDocumentStore(embedding_similarity_function="dot_product")
     store.embedding_similarity_function = "euclidean"  # type: ignore[assignment]
     store.save_to_disk(str(document_path))
     with pytest.raises(ValueError, match="got 'euclidean'"):
-        load_document_data(document_path, identity_path)
+        load_document_data(document_path, manifest_path)

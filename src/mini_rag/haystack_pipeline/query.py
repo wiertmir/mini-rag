@@ -33,7 +33,7 @@ class QueryRetrievalTracer:
     def __init__(self, source_identity: SourceIdentity):
         self._source_identity = source_identity
 
-    @component.output_types(documents=list[Document])
+    @component.output_types(documents=list[Document], trace=dict)
     def run(self, question: str, documents: list[Document], top_k: int):
         trace = {
             "question": question,

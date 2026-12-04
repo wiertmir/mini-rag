@@ -8,3 +8,7 @@ class DocumentIndexStaleError(ValueError):
 
 class DocumentStoreMismatchError(ValueError):
     """Raised when stored documents differ from loaded documents."""
+
+
+class InvalidDimensionError(ValueError):
+    """Raised when passed vector, matrix doesn't have expected dimension"""

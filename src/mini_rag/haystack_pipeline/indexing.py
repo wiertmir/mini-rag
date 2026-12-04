@@ -1,7 +1,7 @@
 import json
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -177,7 +177,7 @@ def _ensure_distinct_output_paths(document_path: Path, manifest_path: Path) -> N
 
 
 @contextmanager
-def _temporary_sibling(target: Path) -> Iterator[Path]:
+def _temporary_sibling(target: Path) -> Generator[Path]:
     # Staging next to the target keeps the final replace on one filesystem
     # and keeps same-named targets in different folders from colliding.
     fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")

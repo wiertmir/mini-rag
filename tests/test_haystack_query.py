@@ -221,3 +221,56 @@ def test_invalid_files_fail_before_pipeline_setup(
     expected_error = ValidationError if invalid_input == "invalid_manifest" else FileNotFoundError
     with pytest.raises(expected_error):
         query.build_query_pipeline(document_path, manifest_path)
+
+
+@pytest.mark.parametrize(
+    ("scores", "threshold", "decision"),
+    [
+        ([], None, "empty"),
+        ([], 0.5, "empty"),
+        ([0.4, 0.2], 0.5, "below_threshold"),
+        ([0.5, 0.2], 0.5, "pass"),
+        ([0.8, 0.2], 0.5, "pass"),
+        ([-0.8, -0.9], None, "pass"),
+    ],
+)
+def test_evidence_gate_decision(scores, threshold, decision):
+    documents = [Document(id=str(i), score=score) for i, score in enumerate(scores)]
+    original_documents = tuple(documents)
+    snapshots = [doc.to_dict() for doc in documents]
+    trace = {"retrieval": {"top_k": 2}, "evidence_gate": {"old": True}}
+    original_trace = json.loads(json.dumps(trace))
+
+    answer, updated_trace = query.apply_evidence_gate(documents, trace, min_best_score=threshold)
+
+    assert updated_trace is not trace
+    assert trace == original_trace
+    assert json.loads(json.dumps(updated_trace)) == {
+        "retrieval": {"top_k": 2},
+        "evidence_gate": {
+            "min_best_score": threshold,
+            "best_score": scores[0] if scores else None,
+            "decision": decision,
+        },
+    }
+    assert [doc.to_dict() for doc in documents] == snapshots
+    assert all(actual is original for actual, original in zip(documents, original_documents))
+    if decision == "pass":
+        assert answer is None
+    else:
+        assert answer is not None
+        assert answer.answer == (
+            "I don't have enough evidence in the retrieved documents to answer this question."
+        )
+        assert answer.insufficient_evidence is True
+        assert answer.citations == []
+        assert answer.retrieved_chunk_ids == [str(i) for i in range(len(scores))]
+
+
+@pytest.mark.parametrize("score", [None, "0.8"])
+@pytest.mark.parametrize("threshold", [None, 0.5])
+def test_evidence_gate_rejects_invalid_best_score(score, threshold):
+    document = Document(id="top", score=score)
+    with pytest.raises(ValueError) as exc:
+        query.apply_evidence_gate([document], {}, min_best_score=threshold)
+    assert str(exc.value).startswith("Evidence-gate documents must have retrieval scores")

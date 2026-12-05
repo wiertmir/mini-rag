@@ -96,7 +96,7 @@ def apply_evidence_gate(
 
     if len(documents) == 0:
         return Answer(
-            answer="I don't have enough evidence in the retrieved documents to answer this question. No of documents=0",
+            answer="I don't have enough evidence in the retrieved documents to answer this question.",
             citations=[],
             insufficient_evidence=True,
             retrieved_chunk_ids=[],
@@ -114,7 +114,7 @@ def apply_evidence_gate(
             new_trace["evidence_gate"]["decision"] = "below_threshold"
 
             return Answer(
-                answer=f"I don't have enough evidence in the retrieved documents to answer this question. Best score {best_score} < {min_best_score}",
+                answer="I don't have enough evidence in the retrieved documents to answer this question.",
                 citations=[],
                 insufficient_evidence=True,
                 retrieved_chunk_ids=[doc.id for doc in documents],

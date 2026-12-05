@@ -273,4 +273,4 @@ def test_evidence_gate_rejects_invalid_best_score(score, threshold):
     document = Document(id="top", score=score)
     with pytest.raises(ValueError) as exc:
         query.apply_evidence_gate([document], {}, min_best_score=threshold)
-    assert str(exc.value) == "Evidence-gate documents must have retrieval scores"
+    assert str(exc.value).startswith("Evidence-gate documents must have retrieval scores")

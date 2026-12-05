@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 from haystack import Document, Pipeline, component
 from haystack.components.embedders import OpenAITextEmbedder
@@ -11,6 +12,7 @@ from mini_rag.haystack_pipeline.indexing import (
     DEFAULT_HAYSTACK_STORE_PATH,
     load_document_data,
 )
+from mini_rag.models import Answer
 
 
 @component
@@ -79,3 +81,45 @@ def build_query_pipeline(
     pipeline.connect("retriever.documents", "tracer.documents")
 
     return pipeline
+
+
+def apply_evidence_gate(
+    documents: list[Document], trace: dict[str, Any], *, min_best_score: float | None = None
+) -> tuple[Answer | None, dict[str, Any]]:
+    new_trace = trace.copy()
+
+    new_trace["evidence_gate"] = {
+        "min_best_score": min_best_score,
+        "best_score": None,
+        "decision": "empty",
+    }
+
+    if len(documents) == 0:
+        return Answer(
+            answer="I don't have enough evidence in the retrieved documents to answer this question. No of documents=0",
+            citations=[],
+            insufficient_evidence=True,
+            retrieved_chunk_ids=[],
+        ), new_trace
+    else:
+        best_score = documents[0].score
+        if not isinstance(best_score, float):
+            raise ValueError(
+                f"Evidence-gate documents must have retrieval scores. Document's (id: {documents[0].id}) score is not float: '{best_score}'"
+            )
+
+        new_trace["evidence_gate"]["best_score"] = best_score
+
+        if min_best_score is not None and best_score < min_best_score:
+            new_trace["evidence_gate"]["decision"] = "below_threshold"
+
+            return Answer(
+                answer=f"I don't have enough evidence in the retrieved documents to answer this question. Best score {best_score} < {min_best_score}",
+                citations=[],
+                insufficient_evidence=True,
+                retrieved_chunk_ids=[doc.id for doc in documents],
+            ), new_trace
+
+    new_trace["evidence_gate"]["decision"] = "pass"
+
+    return None, new_trace

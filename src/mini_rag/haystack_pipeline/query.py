@@ -1,10 +1,13 @@
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
+import rich_struct.log
 from haystack import Document, Pipeline, component
 from haystack.components.embedders import OpenAITextEmbedder
 from haystack.components.retrievers.in_memory import InMemoryEmbeddingRetriever
+from haystack.dataclasses import ChatMessage
 
+from mini_rag.ask import resolve_citations
 from mini_rag.haystack_pipeline.components import SourceIdentity
 from mini_rag.haystack_pipeline.errors import InvalidDimensionError
 from mini_rag.haystack_pipeline.indexing import (
@@ -12,7 +15,113 @@ from mini_rag.haystack_pipeline.indexing import (
     DEFAULT_HAYSTACK_STORE_PATH,
     load_document_data,
 )
-from mini_rag.models import Answer
+from mini_rag.models import Answer, Chunk, LlmAnswer, SearchResult
+from mini_rag.prompts import SYSTEM_PROMPT, build_context, build_user_prompt
+
+logger = rich_struct.log.get_logger()
+
+
+@runtime_checkable
+class StructuredChatGenerator(Protocol):
+    """LLM Chatting with structured outputs"""
+
+    async def run_async(
+        self, messages: list[ChatMessage], generation_kwargs: dict[str, Any] | None = None
+    ) -> dict[str, list[ChatMessage]]: ...
+
+
+def documents_to_search_results(documents: list[Document]) -> list[SearchResult]:
+    results: list[SearchResult] = []
+
+    for i, doc in enumerate(documents, start=1):
+        if doc.score is None or doc.content is None:
+            raise ValueError(f"Retrieved document {doc.id} has no score or content")
+
+        results.append(
+            SearchResult(
+                rank=i,
+                score=doc.score,
+                chunk=Chunk(
+                    chunk_id=doc.id,
+                    text=doc.content,
+                    document_id=doc.meta["document_id"],
+                    title=doc.meta["title"],
+                    collection=doc.meta["collection"],
+                    source_path=doc.meta["source_path"],
+                    source_url=doc.meta["source_url"],
+                    page=doc.meta["page"],
+                    page_end=doc.meta["page_end"],
+                    token_count=doc.meta["token_count"],
+                ),
+            )
+        )
+
+    return results
+
+
+async def run_haystack_query_async(
+    pipeline: Pipeline,
+    generator: StructuredChatGenerator,
+    question: str,
+    *,
+    top_k: int,
+    min_best_score: float | None = None,
+) -> tuple[Answer, dict[str, Any]]:
+    result = await pipeline.run_async(
+        data={
+            "query_embedder": {"text": question},
+            "tracer": {"question": question, "top_k": top_k},
+            "retriever": {"top_k": top_k},
+        }
+    )
+
+    documents: list[Document] = result["tracer"]["documents"]
+    trace = result["tracer"]["trace"]
+
+    failed_answer, new_trace = apply_evidence_gate(documents, trace, min_best_score=min_best_score)
+    if failed_answer is not None:
+        return failed_answer, new_trace
+
+    search_results = documents_to_search_results(documents)
+    context_text, ref_map = build_context(search_results)
+
+    system_message = ChatMessage.from_system(SYSTEM_PROMPT)
+    user_message = ChatMessage.from_user(build_user_prompt(question, context_text))
+    result = await generator.run_async(
+        [system_message, user_message], generation_kwargs={"response_format": LlmAnswer}
+    )
+
+    replies = result["replies"]
+    if len(replies) != 1:
+        raise ValueError("Haystack generator must return exactly one non-empty reply")
+
+    reply_txt = replies[0].text
+    if reply_txt is None or len(reply_txt) == 0:
+        raise ValueError("Haystack generator must return non-empty reply text")
+
+    answer = LlmAnswer.model_validate_json(reply_txt)
+
+    resolved_citations = resolve_citations(answer, ref_map)
+
+    if resolved_citations.non_empty_citations_error:
+        logger.error("LLM failed to answer the question, but still returned non-empty cited refs")
+    if resolved_citations.mismatched_citations:
+        logger.warning(
+            "LLM text answer cites aren't returned in cited refs too: {}",
+            resolved_citations.mismatched_citations,
+        )
+    if resolved_citations.extra_references:
+        logger.warning(
+            "Some of the LLM returned cited refs aren't part of text answer: {}",
+            resolved_citations.extra_references,
+        )
+
+    return Answer(
+        answer=answer.answer,
+        citations=resolved_citations.resolved_citations,
+        insufficient_evidence=answer.insufficient_evidence,
+        retrieved_chunk_ids=[doc.id for doc in documents],
+    ), new_trace
 
 
 @component
@@ -61,6 +170,24 @@ def build_query_pipeline(
     document_path: Path = DEFAULT_HAYSTACK_STORE_PATH,
     manifest_path: Path = DEFAULT_HAYSTACK_MANIFEST_PATH,
 ) -> Pipeline:
+    """Build the query pipeline: embed question -> validate dimension -> retrieve -> trace.
+
+    Pipeline inputs (``pipeline.run(data=...)``):
+        query_embedder.text (str, required): question text to embed.
+        tracer.question (str, required): question text recorded in the trace.
+        tracer.top_k (int, required): top_k value recorded in the trace.
+        retriever.top_k (int | None, optional): number of documents to retrieve.
+            Pass the same value as ``tracer.top_k``; otherwise the store default is used.
+        retriever.filters (dict | None, optional): metadata filters.
+        retriever.scale_score (bool | None, optional): overrides ``scale_score=False``.
+        retriever.return_embedding (bool | None, optional): include embeddings in documents.
+
+    Pipeline results:
+        tracer.documents (list[Document]): retrieved documents, ranked by score.
+        tracer.trace (dict): question, embedding_model, top_k and per-hit rank, score,
+            chunk_id, document_id, page and page_end.
+        query_embedder.meta (dict): embedding API metadata (model, usage).
+    """
     pipeline = Pipeline()
 
     store, index_run_manifest = load_document_data(document_path, manifest_path).unpack()

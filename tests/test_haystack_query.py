@@ -2,15 +2,21 @@ import json
 import socket
 from functools import wraps
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+import pytest_asyncio
 from haystack import Document, component
 from haystack.core.errors import PipelineRuntimeError
+from haystack.dataclasses import ChatMessage
 from haystack.document_stores.in_memory import InMemoryDocumentStore
 from pydantic import ValidationError
 
+from mini_rag.ask import InvalidCitationError
 from mini_rag.haystack_pipeline import query
 from mini_rag.haystack_pipeline.errors import InvalidDimensionError
+from mini_rag.llm import OpenAIAnswerGenerator
+from mini_rag.models import LlmAnswer
 
 
 @component
@@ -274,3 +280,196 @@ def test_evidence_gate_rejects_invalid_best_score(score, threshold):
     with pytest.raises(ValueError) as exc:
         query.apply_evidence_gate([document], {}, min_best_score=threshold)
     assert str(exc.value).startswith("Evidence-gate documents must have retrieval scores")
+
+
+@pytest_asyncio.fixture
+async def ranked_pipeline(monkeypatch):
+    def deny_network(*args, **kwargs):
+        pytest.fail("query test attempted network access")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setattr(socket, "create_connection", deny_network)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
+    store = InMemoryDocumentStore(embedding_similarity_function="cosine", shared=False)
+    documents = [
+        Document(
+            id=f"{key}_p{page:03d}_c001",
+            content=f"Text {key}.",
+            embedding=vector,
+            meta={
+                "document_id": key,
+                "title": f"Title {key}",
+                "collection": "fixture",
+                "source_path": f"{key}.pdf",
+                "source_url": f"https://example.invalid/{key}.pdf",
+                "page": page,
+                "page_end": page_end,
+                "token_count": 3,
+            },
+        )
+        for key, page, page_end, vector in [
+            ("c", 10, 10, [-1.0, 0.0, 0.0]),
+            ("a", 4, 5, [1.0, 0.0, 0.0]),
+            ("b", 7, 7, [0.0, 1.0, 0.0]),
+        ]
+    ]
+    store.write_documents(documents)
+    identity = SimpleNamespace(embedding_model="fixture-model", embedding_dimension=3)
+    manifest = SimpleNamespace(source_identity=identity)
+    monkeypatch.setattr(
+        query, "load_document_data", lambda *_: SimpleNamespace(unpack=lambda: (store, manifest))
+    )
+    monkeypatch.setattr(query, "OpenAITextEmbedder", ThreeDimensionalEmbedder)
+    return query.build_query_pipeline(), store, documents
+
+
+def fake_generator(*texts):
+    return SimpleNamespace(
+        run_async=AsyncMock(
+            return_value={"replies": [ChatMessage.from_assistant(text) for text in texts]}
+        )
+    )
+
+
+async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citations(ranked_pipeline):
+    pipeline, _, _ = ranked_pipeline
+    run = AsyncMock(wraps=pipeline.run_async)
+    pipeline.run_async = run
+    reply = LlmAnswer(answer="Fact [1]. Again [1].", cited_refs=[1], insufficient_evidence=False)
+    generator = fake_generator(reply.model_dump_json())
+
+    answer, trace = await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
+
+    run.assert_awaited_once_with(
+        data={
+            "query_embedder": {"text": "question"},
+            "tracer": {"question": "question", "top_k": 3},
+            "retriever": {"top_k": 3},
+        }
+    )
+    generator.run_async.assert_awaited_once()
+    messages = generator.run_async.await_args.args[0]
+    assert generator.run_async.await_args.kwargs == {
+        "generation_kwargs": {"response_format": LlmAnswer}
+    }
+    assert [message.role.value for message in messages] == ["system", "user"]
+
+    # Snapshot of the rendered Week 1 template, including its delimiters and blank lines.
+    context = (
+        "\n-------------------------------------------------------------------------------\n"
+        "[1] Title a (a), pages 4-5\nText a.\n\n"
+        "\n-------------------------------------------------------------------------------\n"
+        "[2] Title b (b), page 7\nText b.\n\n"
+        "\n-------------------------------------------------------------------------------\n"
+        "[3] Title c (c), page 10\nText c.\n\n"
+    )
+    expected_prompt = (
+        "\nUser question is below (wrapped by tripple ```)\n```\nquestion\n```\n\n"
+        "Data fragments, your all knowledge base is below (wrapped by tripple ```):\n"
+        f"```\n{context}\n```\n"
+    )
+    parse = AsyncMock(return_value=SimpleNamespace(usage=None, id="fixture", output_parsed=reply))
+    client = SimpleNamespace(responses=SimpleNamespace(parse=parse))
+    await OpenAIAnswerGenerator(client, "fixture").generate_async("question", (context, {}))
+    week_one = parse.await_args.kwargs["input"]
+    assert [message.text for message in messages] == [item["content"] for item in week_one]
+    assert messages[1].text == expected_prompt == week_one[1]["content"]
+    assert trace["evidence_gate"]["decision"] == "pass"
+    assert answer.answer == reply.answer
+    assert answer.retrieved_chunk_ids == ["a_p004_c001", "b_p007_c001", "c_p010_c001"]
+    assert [citation.model_dump() for citation in answer.citations] == [
+        {"ref": 1, "chunk_id": "a_p004_c001", "document_id": "a", "page": 4, "page_end": 5}
+    ]
+
+
+@pytest.mark.parametrize("decision", ["empty", "below_threshold"])
+async def test_generation_is_skipped_when_evidence_fails(ranked_pipeline, monkeypatch, decision):
+    pipeline, store, documents = ranked_pipeline
+    if decision == "empty":
+        store.delete_documents([doc.id for doc in documents])
+    else:
+        store.delete_documents(["a_p004_c001"])
+
+    def deny_context(*args):
+        pytest.fail("context must not be built when evidence fails")
+
+    monkeypatch.setattr(query, "build_context", deny_context)
+    generator = fake_generator()
+    answer, trace = await query.run_haystack_query_async(
+        pipeline, generator, "question", top_k=3, min_best_score=0.5
+    )
+    generator.run_async.assert_not_awaited()
+    assert trace["evidence_gate"]["decision"] == decision
+    assert answer.insufficient_evidence and not answer.citations
+    assert answer.retrieved_chunk_ids == (
+        [] if decision == "empty" else ["b_p007_c001", "c_p010_c001"]
+    )
+
+
+@pytest.mark.parametrize(("refuses", "refs"), [(True, []), (True, [1]), (False, [2])])
+async def test_generation_uses_week_one_citation_diagnostics(
+    ranked_pipeline, monkeypatch, refuses, refs
+):
+    pipeline, _, _ = ranked_pipeline
+    logger = Mock()
+    monkeypatch.setattr(query, "logger", logger)
+    reply = LlmAnswer(
+        answer="Not enough evidence." if refuses else "Fact [1].",
+        cited_refs=refs,
+        insufficient_evidence=refuses,
+    )
+    generator = fake_generator(reply.model_dump_json())
+    answer, trace = await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
+    generator.run_async.assert_awaited_once()
+    assert trace["evidence_gate"]["decision"] == "pass"
+    assert answer.insufficient_evidence is refuses
+    assert answer.retrieved_chunk_ids == ["a_p004_c001", "b_p007_c001", "c_p010_c001"]
+    if refuses:
+        assert answer.citations == []
+        assert logger.error.call_count == int(bool(refs))
+    else:
+        assert [citation.ref for citation in answer.citations] == [1]
+        assert [call.args[-1] for call in logger.warning.call_args_list] == [[1], [2]]
+
+
+@pytest.mark.parametrize("texts", [(), ("{}", "{}"), ("",), (None,)])
+async def test_generation_requires_exactly_one_nonempty_reply(ranked_pipeline, texts):
+    pipeline, _, _ = ranked_pipeline
+    generator = fake_generator(*texts)
+    with pytest.raises(
+        ValueError, match="^Haystack generator must return exactly one non-empty reply$"
+    ):
+        await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
+    generator.run_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        ("bad json", ValidationError),
+        ("{}", ValidationError),
+        ("   ", ValidationError),
+        (
+            '{"answer":"Fact [4].","cited_refs":[4],"insufficient_evidence":false}',
+            InvalidCitationError,
+        ),
+        ('{"answer":"Fact.","cited_refs":[],"insufficient_evidence":false}', ValidationError),
+    ],
+)
+async def test_generation_propagates_invalid_reply_errors(ranked_pipeline, text, error):
+    pipeline, _, _ = ranked_pipeline
+    generator = fake_generator(text)
+    with pytest.raises(error):
+        await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
+    generator.run_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("score", None), ("score", 2.0), ("content", None), ("content", "")]
+)
+async def test_conversion_rejects_invalid_documents_with_pydantic(ranked_pipeline, field, value):
+    _, _, documents = ranked_pipeline
+    document = Document.from_dict({**documents[0].to_dict(), "score": 0.1, field: value})
+    with pytest.raises(ValidationError):
+        query.documents_to_search_results([document])

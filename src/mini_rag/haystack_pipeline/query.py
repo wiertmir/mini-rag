@@ -33,17 +33,15 @@ class StructuredChatGenerator(Protocol):
 def documents_to_search_results(documents: list[Document]) -> list[SearchResult]:
     results: list[SearchResult] = []
 
+    # Missing score/content is left to Pydantic, which raises ValidationError.
     for i, doc in enumerate(documents, start=1):
-        if doc.score is None or doc.content is None:
-            raise ValueError(f"Retrieved document {doc.id} has no score or content")
-
         results.append(
             SearchResult(
                 rank=i,
-                score=doc.score,
+                score=doc.score,  # type: ignore[arg-type]
                 chunk=Chunk(
                     chunk_id=doc.id,
-                    text=doc.content,
+                    text=doc.content,  # type: ignore[arg-type]
                     document_id=doc.meta["document_id"],
                     title=doc.meta["title"],
                     collection=doc.meta["collection"],
@@ -92,12 +90,9 @@ async def run_haystack_query_async(
     )
 
     replies = result["replies"]
-    if len(replies) != 1:
+    reply_txt = replies[0].text if len(replies) == 1 else None
+    if not reply_txt:
         raise ValueError("Haystack generator must return exactly one non-empty reply")
-
-    reply_txt = replies[0].text
-    if reply_txt is None or len(reply_txt) == 0:
-        raise ValueError("Haystack generator must return non-empty reply text")
 
     answer = LlmAnswer.model_validate_json(reply_txt)
 

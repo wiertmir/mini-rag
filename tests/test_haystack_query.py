@@ -473,3 +473,133 @@ async def test_conversion_rejects_invalid_documents_with_pydantic(ranked_pipelin
     document = Document.from_dict({**documents[0].to_dict(), "score": 0.1, field: value})
     with pytest.raises(ValidationError):
         query.documents_to_search_results([document])
+
+
+@pytest.mark.asyncio
+async def test_evaluate_haystack_reuses_one_persisted_pipeline(
+    ranked_pipeline, monkeypatch, tmp_path
+):
+    import haystack
+
+    from mini_rag.hashing import calculate_file_sha, calculate_text_sha
+    from mini_rag.haystack_pipeline import evaluation
+    from mini_rag.models import AnswerEvaluationRecord, AnswerEvaluationSummary, Question
+    from mini_rag.prompts import SYSTEM_PROMPT
+
+    _, store, _ = ranked_pipeline
+    document_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "manifest.json"
+    questions_path = tmp_path / "questions.jsonl"
+    output_dir = tmp_path / "results"
+    store.save_to_disk(str(document_path))
+    ingest = {
+        "tokenizer": "test",
+        "strategy": "sections",
+        "chunk_size": 600,
+        "chunk_overlap": 90,
+        "min_chunk_tokens": 0,
+        "skip_patterns": [],
+        "box_pattern": None,
+    }
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "index_dir": str(tmp_path),
+                "store_path": str(document_path),
+                "duplicate_policy": "overwrite",
+                "rebuild": True,
+                "documents_written": 3,
+                "documents_in_store": 3,
+                "source_identity": {
+                    "chunks_sha256": "a" * 64,
+                    "embeddings_sha256": "b" * 64,
+                    "embedding_model": "fixture-model",
+                    "embedding_dimension": 3,
+                    "ingest_parameters": ingest,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    questions = [
+        Question(
+            id=f"Q{i}",
+            question="question",
+            type="simple",
+            reference_answer="Fact.",
+            expected_documents=["a"],
+            answerable=True,
+            review_status="draft_not_page_verified",
+        )
+        for i in range(3)
+    ]
+    questions_path.write_text("\n".join(q.model_dump_json() for q in questions), encoding="utf-8")
+    generator = fake_generator()
+    generator.run_async.side_effect = [
+        {"replies": [ChatMessage.from_assistant(reply.model_dump_json())]}
+        for reply in (
+            LlmAnswer(answer="Fact [1].", cited_refs=[1], insufficient_evidence=False),
+            LlmAnswer(answer="Not enough evidence.", cited_refs=[], insufficient_evidence=True),
+            LlmAnswer(answer="Invalid [99].", cited_refs=[99], insufficient_evidence=False),
+        )
+    ]
+    load = Mock(wraps=evaluation.load_document_data)
+    build = Mock(wraps=evaluation.build_query_pipeline_from_data)
+    answer = AsyncMock(wraps=query.run_haystack_query_async)
+    monkeypatch.setattr(evaluation, "load_document_data", load)
+    monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", build)
+    monkeypatch.setattr(evaluation, "run_haystack_query_async", answer)
+
+    await evaluation.evaluate_haystack(
+        questions_path,
+        output_dir,
+        generator,
+        "fixture-answer",
+        document_path=document_path,
+        manifest_path=manifest_path,
+        top_k=2,
+        min_best_score=0.8,
+    )
+
+    load.assert_called_once()
+    build.assert_called_once()
+    generator.run_async.assert_awaited()
+    assert generator.run_async.await_count == 3
+    assert len({id(call.args[0]) for call in answer.await_args_list}) == 1
+    assert [call.args[2] for call in answer.await_args_list] == [q.question for q in questions]
+    records = [
+        AnswerEvaluationRecord.model_validate_json(line)
+        for line in (output_dir / "baseline.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [record.id for record in records] == [q.id for q in questions]
+    assert records[0].cites_expected_document is True
+    assert records[1].insufficient_evidence is True
+    assert records[2].error == "invalid_citation"
+    summary = AnswerEvaluationSummary.model_validate_json(
+        (output_dir / "baseline_summary.json").read_text(encoding="utf-8")
+    )
+    assert summary.counts.model_dump() == {
+        "records": 3,
+        "errors": 1,
+        "refusals": 1,
+        "invalid_citation": 1,
+        "answerable": 3,
+        "answerable_citation_hits": 1,
+    }
+    assert summary.configuration.model_dump(exclude={"timestamp", "concurrency"}) == {
+        "answer_model": "fixture-answer",
+        "top_k": 2,
+        "embedding_model": "fixture-model",
+        "chunks_sha256": "a" * 64,
+        "dataset_sha256": calculate_file_sha(questions_path),
+        "prompt_sha256": calculate_text_sha(SYSTEM_PROMPT),
+        "ingest_parameters": ingest,
+    }
+    assert summary.haystack is not None
+    assert summary.haystack.model_dump() == {
+        "backend": "haystack",
+        "haystack_version": haystack.__version__,
+        "embeddings_sha256": "b" * 64,
+        "store_sha256": calculate_file_sha(document_path),
+        "min_best_score": 0.8,
+    }

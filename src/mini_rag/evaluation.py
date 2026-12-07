@@ -1,5 +1,5 @@
 import time
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from statistics import mean
@@ -12,12 +12,14 @@ from mini_rag.errors import OutputAlreadyExists
 from mini_rag.hashing import calculate_file_sha, calculate_text_sha
 from mini_rag.llm import AnswerGenerator, Retriever
 from mini_rag.models import (
+    Answer,
     AnswerEvaluationConfiguration,
     AnswerEvaluationCounts,
     AnswerEvaluationIngestParameters,
     AnswerEvaluationLatency,
     AnswerEvaluationRecord,
     AnswerEvaluationSummary,
+    HaystackEvaluationDetails,
     Question,
     RetrievalEvaluationRecord,
 )
@@ -74,7 +76,40 @@ async def baseline_evaluation_loop(
     answer_generator: AnswerGenerator,
     top_k: int,
     force_overwrite: bool,
-):
+) -> None:
+    await evaluate_answers_async(
+        questions_path,
+        output_dir,
+        lambda question: ask_async(question, retriever, answer_generator, top_k),
+        lambda: AnswerEvaluationConfiguration(
+            answer_model=answer_generator.model_name,
+            embedding_model=retriever.embedding_manifest.model,
+            top_k=top_k,
+            chunks_sha256=retriever.embedding_manifest.chunks_sha256,
+            dataset_sha256=calculate_file_sha(questions_path),
+            prompt_sha256=calculate_text_sha(SYSTEM_PROMPT),
+            ingest_parameters=AnswerEvaluationIngestParameters(
+                tokenizer=retriever.ingest_manifest.parameters.tokenizer,
+                strategy=retriever.ingest_manifest.parameters.strategy,
+                chunk_size=retriever.ingest_manifest.parameters.chunk_size,
+                chunk_overlap=retriever.ingest_manifest.parameters.chunk_overlap,
+                min_chunk_tokens=retriever.ingest_manifest.parameters.min_chunk_tokens,
+                skip_patterns=retriever.ingest_manifest.parameters.skip_patterns,
+                box_pattern=retriever.ingest_manifest.parameters.box_pattern,
+            ),
+        ),
+        force_overwrite,
+    )
+
+
+async def evaluate_answers_async(
+    questions_path: Path,
+    output_dir: Path,
+    answer_question: Callable[[str], Awaitable[Answer]],
+    build_configuration: Callable[[], AnswerEvaluationConfiguration],
+    force_overwrite: bool,
+    haystack: HaystackEvaluationDetails | None = None,
+) -> None:
     logger.info("Loading questions from {}", questions_path)
     questions = load_questions_async(questions_path)
 
@@ -108,7 +143,7 @@ async def baseline_evaluation_loop(
             try:
                 if question.answerable:
                     answerable_count += 1
-                answer = await ask_async(question.question, retriever, answer_generator, top_k)
+                answer = await answer_question(question.question)
 
                 # No errors
                 record = AnswerEvaluationRecord(
@@ -161,24 +196,9 @@ async def baseline_evaluation_loop(
             await record_file.write(record.model_dump_json() + "\n")
             latencies.append(record.latency_s)
 
+    configuration_summary = build_configuration()
     summary = AnswerEvaluationSummary(
-        configuration=AnswerEvaluationConfiguration(
-            answer_model=answer_generator.model_name,
-            embedding_model=retriever.embedding_manifest.model,
-            top_k=top_k,
-            chunks_sha256=retriever.embedding_manifest.chunks_sha256,
-            dataset_sha256=calculate_file_sha(questions_path),
-            prompt_sha256=calculate_text_sha(SYSTEM_PROMPT),
-            ingest_parameters=AnswerEvaluationIngestParameters(
-                tokenizer=retriever.ingest_manifest.parameters.tokenizer,
-                strategy=retriever.ingest_manifest.parameters.strategy,
-                chunk_size=retriever.ingest_manifest.parameters.chunk_size,
-                chunk_overlap=retriever.ingest_manifest.parameters.chunk_overlap,
-                min_chunk_tokens=retriever.ingest_manifest.parameters.min_chunk_tokens,
-                skip_patterns=retriever.ingest_manifest.parameters.skip_patterns,
-                box_pattern=retriever.ingest_manifest.parameters.box_pattern,
-            ),
-        ),
+        configuration=configuration_summary,
         counts=AnswerEvaluationCounts(
             records=record_count,
             errors=error_count,
@@ -188,8 +208,12 @@ async def baseline_evaluation_loop(
             answerable_citation_hits=answerable_hit_count,
         ),
         latency_s=AnswerEvaluationLatency(mean=mean(latencies), max=max(latencies)),
+        haystack=haystack,
     )
+
+    # Omit only the top-level `haystack` key so Week 1 summaries keep their JSON shape.
+    summary_exclude = {"haystack"} if summary.haystack is None else None
 
     logger.debug("Saving evaluation summary to {}", summary_file_path)
     async with aiofiles.open(summary_file_path, mode="w", encoding="utf-8") as summary_file:
-        await summary_file.write(summary.model_dump_json(indent=2))
+        await summary_file.write(summary.model_dump_json(indent=2, exclude=summary_exclude))

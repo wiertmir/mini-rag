@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -349,9 +349,20 @@ class AnswerEvaluationLatency(BaseModel):
     max: float = Field(ge=0)
 
 
+class HaystackEvaluationDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["haystack"]
+    haystack_version: str
+    embeddings_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    store_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    min_best_score: float | None
+
+
 class AnswerEvaluationSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     configuration: AnswerEvaluationConfiguration
     counts: AnswerEvaluationCounts
     latency_s: AnswerEvaluationLatency
+    haystack: HaystackEvaluationDetails | None = None

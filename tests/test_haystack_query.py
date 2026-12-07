@@ -524,7 +524,7 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
     questions = [
         Question(
             id=f"Q{i}",
-            question="question",
+            question=f"question {i}",
             type="simple",
             reference_answer="Fact.",
             expected_documents=["a"],
@@ -546,6 +546,18 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
     load = Mock(wraps=evaluation.load_document_data)
     build = Mock(wraps=evaluation.build_query_pipeline_from_data)
     answer = AsyncMock(wraps=query.run_haystack_query_async)
+
+    @component
+    class EvaluationEmbedder:
+        def __init__(self, model: str):
+            assert model == "fixture-model"
+
+        @component.output_types(embedding=list[float])
+        def run(self, text: str):
+            assert text in {q.question for q in questions}
+            return {"embedding": [1.0, 0.0, 0.0]}
+
+    monkeypatch.setattr(query, "OpenAITextEmbedder", EvaluationEmbedder)
     monkeypatch.setattr(evaluation, "load_document_data", load)
     monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", build)
     monkeypatch.setattr(evaluation, "run_haystack_query_async", answer)
@@ -567,11 +579,15 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
     assert generator.run_async.await_count == 3
     assert len({id(call.args[0]) for call in answer.await_args_list}) == 1
     assert [call.args[2] for call in answer.await_args_list] == [q.question for q in questions]
+    assert all(
+        call.kwargs == {"top_k": 2, "min_best_score": 0.8} for call in answer.await_args_list
+    )
     records = [
         AnswerEvaluationRecord.model_validate_json(line)
         for line in (output_dir / "baseline.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert [record.id for record in records] == [q.id for q in questions]
+    assert [record.question for record in records] == [q.question for q in questions]
     assert records[0].cites_expected_document is True
     assert records[1].insufficient_evidence is True
     assert records[2].error == "invalid_citation"

@@ -59,6 +59,12 @@ be plain English.
   the target, in that order. Refactoring verbs take code as their object:
   "extract the code in `X` that does Y into a new function `Z`", not "extract
   `<signature>`". Name the source function in the same bullet.
+- **Code changes versus commands.** Check that the card separates changes to
+  application code from commands to run in a shell, interpreter, or other tool.
+  For a call in application code, require enough context to infer where it
+  belongs and why; ask for an exact caller only if that is unclear.
+- **Code blocks.** Require fenced blocks with the appropriate language tag
+  for long code, scripts, commands, and function signatures.
 - **Order of information.** Purpose and data flow come before a long
   signature. Long signatures are split into one parameter per line, each with
   its meaning, caller and timing.

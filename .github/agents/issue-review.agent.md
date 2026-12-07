@@ -30,13 +30,26 @@ be plain English.
 - Fetch the remote and review against the branch and commit the card says to
   start from, usually `origin/week-02-haystack` after the dependency is
   merged. The local checkout may be behind. Use `git show <sha>:<path>` rather
-  than the working tree. State the commit you checked in the comment.
+  than the working tree. State the commit you checked in the comment. In zsh,
+  quote the ref (`"${REF}:path"`): `$REF:p…` is read as a history modifier.
+- The card describes code, not one machine. Git-ignored runtime files
+  (`index/`, local stores, logs) are not ground truth. If local state blocks a
+  step, tell Mirek in the chat or fix it when asked; do not report it as a
+  card defect. Report only what any checkout of the start commit would hit.
 - Check that every named file, function, signature, type, field, constant,
   default value and command exists and behaves as the card describes. Report
   each mismatch with `path:line`.
 - Read the tests the card says must keep passing. Look for fixtures or
   monkeypatches that silently limit the implementation, for example a
-  stand-in object that only offers one method.
+  stand-in object that only offers one method. Also check that the existing
+  test seams still work after the change: a monkeypatch on a module attribute
+  does not reach an object that is now built from config, YAML or a registry.
+- Verify library behavior on the pinned version, not from memory. When a
+  finding depends on how a library acts (serialization, lazy credentials,
+  class lookup), run a tiny offline experiment in the scratchpad first.
+- When a card asks for parity with a saved reference, recompute the hashes
+  the reference records (dataset, prompt, chunks) from the start commit and
+  report any mismatch.
 - Look for model defaults and side effects that change meaning when the card
   moves code, for example a timestamp default that records creation time.
 
@@ -61,6 +74,23 @@ be plain English.
   illustrates. Otherwise suggest replacing it with one plain sentence.
 - **Duplication.** Flag steps that ask the learner to rewrite logic that
   already exists or is written twice in the same card.
+- **Precedents.** If the repo already solves the same problem elsewhere (for
+  example a save/load pair for another graph), the card should point to it.
+- **Named producers.** Every artifact the card asks to commit needs a named
+  function or command that writes it, so it can be regenerated and tested.
+- **Named fields.** Every new output field, key and flag needs an exact name
+  and meaning; tests cannot check "durations where measured".
+- **Deterministic artifacts.** A committed file must not pick up random IDs,
+  absolute paths or hashes from a git-ignored input. Ask whether CI could
+  regenerate it and get the same bytes.
+- **Stored but unused.** Flag values the card asks to persist and then always
+  overwrite on load; the card must say whether they are placeholders or must
+  match.
+- **Guard timing.** Checks that can refuse a run (existing outputs, missing
+  inputs, overwrite flags) must happen before any paid or slow call. Say which
+  outputs each force flag covers.
+- **Error paths.** Note data that is lost when the code raises, such as a raw
+  reply the trace was meant to keep, so the card states it on purpose.
 - **Checks.** The local commands in the steps must match the Done when and CI
   gate (`ruff check .`, `ruff format --check .`, `mypy src`, the offline
   pytest marker).

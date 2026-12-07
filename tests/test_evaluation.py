@@ -347,6 +347,18 @@ def test_committed_embedding_results_match_summary(model_dir: str) -> None:
 # --- Answer baseline (#19): offline contract/regression checks ---------------
 
 
+def test_shared_evaluator_haystack_metadata_is_keyword_only() -> None:
+    from inspect import signature
+
+    from mini_rag.evaluation import evaluate_answers_async
+
+    sig = signature(evaluate_answers_async)
+    required_args = (None, None, None, None, False)
+    sig.bind(*required_args, haystack=None)
+    with pytest.raises(TypeError):
+        sig.bind(*required_args, None)
+
+
 def baseline_dependencies() -> tuple[Any, Any]:
     parameters = IngestManifestParameters(
         tokenizer="test",

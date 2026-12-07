@@ -347,6 +347,18 @@ def test_committed_embedding_results_match_summary(model_dir: str) -> None:
 # --- Answer baseline (#19): offline contract/regression checks ---------------
 
 
+def test_shared_evaluator_haystack_metadata_is_keyword_only() -> None:
+    from inspect import signature
+
+    from mini_rag.evaluation import evaluate_answers_async
+
+    sig = signature(evaluate_answers_async)
+    required_args = (None, None, None, None, False)
+    sig.bind(*required_args, haystack=None)
+    with pytest.raises(TypeError):
+        sig.bind(*required_args, None)
+
+
 def baseline_dependencies() -> tuple[Any, Any]:
     parameters = IngestManifestParameters(
         tokenizer="test",
@@ -497,6 +509,8 @@ async def test_baseline_summary_counts_hits_refusals_errors_and_all_latencies(
         == baseline_dependencies()[0].ingest_manifest.parameters.model_dump()
     )
     assert config["concurrency"] == 1
+    assert "haystack" not in summary
+    assert config["ingest_parameters"]["box_pattern"] is None
     assert summary["latency_s"]["mean"] == pytest.approx(sum(r["latency_s"] for r in records) / 6)
     assert summary["latency_s"]["max"] == max(r["latency_s"] for r in records)
     AnswerEvaluationSummary.model_validate(summary)

@@ -13,6 +13,7 @@ from mini_rag.haystack_pipeline.errors import InvalidDimensionError
 from mini_rag.haystack_pipeline.indexing import (
     DEFAULT_HAYSTACK_MANIFEST_PATH,
     DEFAULT_HAYSTACK_STORE_PATH,
+    DocumentStoreData,
     load_document_data,
 )
 from mini_rag.models import Answer, Chunk, LlmAnswer, SearchResult
@@ -183,9 +184,31 @@ def build_query_pipeline(
             chunk_id, document_id, page and page_end.
         query_embedder.meta (dict): embedding API metadata (model, usage).
     """
+    return build_query_pipeline_from_data(load_document_data(document_path, manifest_path))
+
+
+def build_query_pipeline_from_data(data: DocumentStoreData) -> Pipeline:
+    """Build the query pipeline: embed question -> validate dimension -> retrieve -> trace.
+
+    Pipeline inputs (``pipeline.run(data=...)``):
+        query_embedder.text (str, required): question text to embed.
+        tracer.question (str, required): question text recorded in the trace.
+        tracer.top_k (int, required): top_k value recorded in the trace.
+        retriever.top_k (int | None, optional): number of documents to retrieve.
+            Pass the same value as ``tracer.top_k``; otherwise the store default is used.
+        retriever.filters (dict | None, optional): metadata filters.
+        retriever.scale_score (bool | None, optional): overrides ``scale_score=False``.
+        retriever.return_embedding (bool | None, optional): include embeddings in documents.
+
+    Pipeline results:
+        tracer.documents (list[Document]): retrieved documents, ranked by score.
+        tracer.trace (dict): question, embedding_model, top_k and per-hit rank, score,
+            chunk_id, document_id, page and page_end.
+        query_embedder.meta (dict): embedding API metadata (model, usage).
+    """
     pipeline = Pipeline()
 
-    store, index_run_manifest = load_document_data(document_path, manifest_path).unpack()
+    store, index_run_manifest = data.unpack()
 
     query_embedder = OpenAITextEmbedder(model=index_run_manifest.source_identity.embedding_model)
     pipeline.add_component("query_embedder", query_embedder)

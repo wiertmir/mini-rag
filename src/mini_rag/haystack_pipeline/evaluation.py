@@ -86,5 +86,5 @@ async def evaluate_haystack(
         lambda q: _run_haystack_query_async(pipeline, generator, q, top_k, min_best_score),
         lambda: answerEvaluationConfiguration,
         force_overwrite,
-        haystackEvaluationDetails,
+        haystack=haystackEvaluationDetails,
     )

@@ -1,6 +1,7 @@
 import json
 import socket
 from functools import wraps
+from importlib.metadata import version
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -10,6 +11,7 @@ from haystack import Document, component
 from haystack.core.errors import PipelineRuntimeError
 from haystack.dataclasses import ChatMessage
 from haystack.document_stores.in_memory import InMemoryDocumentStore
+from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from mini_rag.ask import InvalidCitationError
@@ -324,15 +326,20 @@ async def ranked_pipeline(monkeypatch):
     return query.build_query_pipeline(), store, documents
 
 
-def fake_generator(*texts):
-    return SimpleNamespace(
-        run_async=AsyncMock(
+class FakeGenerator:
+    def __init__(self, *texts: str):
+        self.run_async = AsyncMock(
             return_value={"replies": [ChatMessage.from_assistant(text) for text in texts]}
         )
-    )
 
 
-async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citations(ranked_pipeline):
+def fake_generator(*texts: str) -> FakeGenerator:
+    return FakeGenerator(*texts)
+
+
+async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citations(
+    ranked_pipeline, monkeypatch
+):
     pipeline, _, _ = ranked_pipeline
     run = AsyncMock(wraps=pipeline.run_async)
     pipeline.run_async = run
@@ -349,6 +356,7 @@ async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citation
         }
     )
     generator.run_async.assert_awaited_once()
+    assert generator.run_async.await_args is not None
     messages = generator.run_async.await_args.args[0]
     assert generator.run_async.await_args.kwargs == {
         "generation_kwargs": {"response_format": LlmAnswer}
@@ -370,8 +378,10 @@ async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citation
         f"```\n{context}\n```\n"
     )
     parse = AsyncMock(return_value=SimpleNamespace(usage=None, id="fixture", output_parsed=reply))
-    client = SimpleNamespace(responses=SimpleNamespace(parse=parse))
-    await OpenAIAnswerGenerator(client, "fixture").generate_async("question", (context, {}))
+    async with AsyncOpenAI(api_key="fixture") as client:
+        monkeypatch.setattr(client.responses, "parse", parse)
+        await OpenAIAnswerGenerator(client, "fixture").generate_async("question", (context, {}))
+    assert parse.await_args is not None
     week_one = parse.await_args.kwargs["input"]
     assert [message.text for message in messages] == [item["content"] for item in week_one]
     assert messages[1].text == expected_prompt == week_one[1]["content"]
@@ -422,6 +432,7 @@ async def test_generation_uses_week_one_citation_diagnostics(
     generator = fake_generator(reply.model_dump_json())
     answer, trace = await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
     generator.run_async.assert_awaited_once()
+    assert generator.run_async.await_args is not None
     assert trace["evidence_gate"]["decision"] == "pass"
     assert answer.insufficient_evidence is refuses
     assert answer.retrieved_chunk_ids == ["a_p004_c001", "b_p007_c001", "c_p010_c001"]
@@ -442,6 +453,7 @@ async def test_generation_requires_exactly_one_nonempty_reply(ranked_pipeline, t
     ):
         await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
     generator.run_async.assert_awaited_once()
+    assert generator.run_async.await_args is not None
 
 
 @pytest.mark.parametrize(
@@ -463,6 +475,7 @@ async def test_generation_propagates_invalid_reply_errors(ranked_pipeline, text,
     with pytest.raises(error):
         await query.run_haystack_query_async(pipeline, generator, "question", top_k=3)
     generator.run_async.assert_awaited_once()
+    assert generator.run_async.await_args is not None
 
 
 @pytest.mark.parametrize(
@@ -479,11 +492,15 @@ async def test_conversion_rejects_invalid_documents_with_pydantic(ranked_pipelin
 async def test_evaluate_haystack_reuses_one_persisted_pipeline(
     ranked_pipeline, monkeypatch, tmp_path
 ):
-    import haystack
-
     from mini_rag.hashing import calculate_file_sha, calculate_text_sha
     from mini_rag.haystack_pipeline import evaluation
-    from mini_rag.models import AnswerEvaluationRecord, AnswerEvaluationSummary, Question
+    from mini_rag.models import (
+        AnswerEvaluationRecord,
+        AnswerEvaluationSummary,
+        Question,
+        QuestionType,
+        ReviewStatusType,
+    )
     from mini_rag.prompts import SYSTEM_PROMPT
 
     _, store, _ = ranked_pipeline
@@ -525,11 +542,11 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
         Question(
             id=f"Q{i}",
             question=f"question {i}",
-            type="simple",
+            type=QuestionType.SIMPLE,
             reference_answer="Fact.",
             expected_documents=["a"],
             answerable=True,
-            review_status="draft_not_page_verified",
+            review_status=ReviewStatusType.DRAFT_NOT_PAGE_VERIFIED,
         )
         for i in range(3)
     ]
@@ -614,7 +631,7 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
     assert summary.haystack is not None
     assert summary.haystack.model_dump() == {
         "backend": "haystack",
-        "haystack_version": haystack.__version__,
+        "haystack_version": version("haystack-ai"),
         "embeddings_sha256": "b" * 64,
         "store_sha256": calculate_file_sha(document_path),
         "min_best_score": 0.8,

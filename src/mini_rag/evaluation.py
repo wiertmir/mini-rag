@@ -108,6 +108,7 @@ async def evaluate_answers_async(
     answer_question: Callable[[str], Awaitable[Answer]],
     build_configuration: Callable[[], AnswerEvaluationConfiguration],
     force_overwrite: bool,
+    *,
     haystack: HaystackEvaluationDetails | None = None,
 ) -> None:
     logger.info("Loading questions from {}", questions_path)

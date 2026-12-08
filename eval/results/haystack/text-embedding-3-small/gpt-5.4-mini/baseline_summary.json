@@ -18,26 +18,26 @@
       ],
       "box_pattern": "^(Cross-Chapter )?Box [\\w.]+ \\|"
     },
-    "timestamp": "2026-12-08T22:29:20.718748+09:00",
+    "timestamp": "2026-12-08T23:16:23.280090+09:00",
     "concurrency": 1
   },
   "counts": {
     "records": 30,
     "errors": 0,
-    "refusals": 2,
+    "refusals": 3,
     "invalid_citation": 0,
     "answerable": 28,
-    "answerable_citation_hits": 25
+    "answerable_citation_hits": 24
   },
   "latency_s": {
-    "mean": 1.7930755800024296,
-    "max": 2.5047611999325454
+    "mean": 2.3812924266637614,
+    "max": 3.8518244000151753
   },
   "haystack": {
     "backend": "haystack",
     "haystack_version": "3.5.0",
     "embeddings_sha256": "4f6160fb72b2350d9c34b9ee8b024aa355105fea3383b36f2319d500cbd8f3bf",
-    "store_sha256": "94ca96e1d3fdd36972c917a73a0f296d2cd9aa186490d2e5c532f4a7ba2231bf",
+    "store_sha256": "2e679949d32e9727bb4d0d1cd1dd65408ab1545959cc8f3e2fc9ac65294b4cc7",
     "min_best_score": null
   }
 }

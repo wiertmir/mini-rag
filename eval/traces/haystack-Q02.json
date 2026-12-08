@@ -5,7 +5,7 @@
   "hits": [
     {
       "rank": 1,
-      "score": 0.6521398377948714,
+      "score": 0.6521511972542788,
       "chunk_id": "WGIII_CH14_p047_c002",
       "document_id": "WGIII_CH14",
       "page": 47,
@@ -13,7 +13,7 @@
     },
     {
       "rank": 2,
-      "score": 0.6512045651565128,
+      "score": 0.6511851670618274,
       "chunk_id": "WGIII_CH04_p061_c002",
       "document_id": "WGIII_CH04",
       "page": 61,
@@ -21,7 +21,7 @@
     },
     {
       "rank": 3,
-      "score": 0.6441973197683397,
+      "score": 0.6441962312406755,
       "chunk_id": "WGIII_CH17_p032_c003",
       "document_id": "WGIII_CH17",
       "page": 32,
@@ -29,7 +29,7 @@
     },
     {
       "rank": 4,
-      "score": 0.6364098029761256,
+      "score": 0.6363986804376248,
       "chunk_id": "WGIII_CH13_p049_c001",
       "document_id": "WGIII_CH13",
       "page": 49,
@@ -37,7 +37,7 @@
     },
     {
       "rank": 5,
-      "score": 0.6308812851894896,
+      "score": 0.6308615302934488,
       "chunk_id": "WGIII_CH04_p060_c003",
       "document_id": "WGIII_CH04",
       "page": 60,
@@ -46,13 +46,13 @@
   ],
   "evidence_gate": {
     "min_best_score": null,
-    "best_score": 0.6521398377948714,
+    "best_score": 0.6521511972542788,
     "decision": "pass"
   },
   "prompt_chars": 11294,
-  "raw_reply": "{\"answer\":\"Climate mitigation is about reducing greenhouse gas emissions or otherwise addressing climate change in ways that are linked to sustainable development and can involve policy and finance trade-offs with adaptation [1][2][5]. Adaptation is about adjusting to actual or expected climate and its effects in order to moderate harm, exploit beneficial opportunities, reduce vulnerability, or increase resilience [1].\",\"cited_refs\":[1,2,5],\"insufficient_evidence\":false}",
+  "raw_reply": "{\"answer\":\"Climate mitigation and adaptation are different but linked: mitigation is about reducing climate change emissions/impacts through actions such as those that can lower GHG emissions, while adaptation is about adjusting to actual or expected climate and its effects to moderate harm or take advantage of benefits. [1][5] Adaptation focuses on lessening harm, reducing exposure and vulnerability, and increasing resilience to climate risks. [1]\",\"cited_refs\":[1,5],\"insufficient_evidence\":false}",
   "answer": {
-    "answer": "Climate mitigation is about reducing greenhouse gas emissions or otherwise addressing climate change in ways that are linked to sustainable development and can involve policy and finance trade-offs with adaptation [1][2][5]. Adaptation is about adjusting to actual or expected climate and its effects in order to moderate harm, exploit beneficial opportunities, reduce vulnerability, or increase resilience [1].",
+    "answer": "Climate mitigation and adaptation are different but linked: mitigation is about reducing climate change emissions/impacts through actions such as those that can lower GHG emissions, while adaptation is about adjusting to actual or expected climate and its effects to moderate harm or take advantage of benefits. [1][5] Adaptation focuses on lessening harm, reducing exposure and vulnerability, and increasing resilience to climate risks. [1]",
     "citations": [
       {
         "ref": 1,
@@ -60,13 +60,6 @@
         "document_id": "WGIII_CH14",
         "page": 47,
         "page_end": 47
-      },
-      {
-        "ref": 2,
-        "chunk_id": "WGIII_CH04_p061_c002",
-        "document_id": "WGIII_CH04",
-        "page": 61,
-        "page_end": 61
       },
       {
         "ref": 5,
@@ -86,7 +79,7 @@
     ]
   },
   "timings_s": {
-    "retrieval": 0.47918440005742013,
-    "generation": 1.0626165000721812
+    "retrieval": 0.9516493999399245,
+    "generation": 1.8856637999415398
   }
 }

@@ -1007,9 +1007,11 @@ async def test_q02_trace_is_saved_from_its_single_evaluation_query(
         "answer": answer.model_dump(mode="json"),
     }
     query = AsyncMock(return_value=(answer, trace))
+    logger = Mock()
     monkeypatch.setattr(evaluation, "load_document_data", Mock(return_value=data))
     monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", Mock(return_value=pipeline))
     monkeypatch.setattr(evaluation, "run_haystack_query_async", query)
+    monkeypatch.setattr(evaluation, "logger", logger)
 
     await evaluation.evaluate_haystack_async(
         questions_path,
@@ -1026,6 +1028,11 @@ async def test_q02_trace_is_saved_from_its_single_evaluation_query(
     assert saved_trace == trace
     assert saved_trace["answer"] == answer.model_dump(mode="json")
     assert trace_path.parent.is_dir()
+    logger.info.assert_called_once()
+    log_args = logger.info.call_args.args
+    log_message = log_args[0].format(*log_args[1:])
+    assert "Q02" in log_message
+    assert str(trace_path) in log_message
     baseline_record = json.loads(
         (output_dir / "baseline.jsonl").read_text(encoding="utf-8").splitlines()[0]
     )

@@ -97,6 +97,9 @@ be plain English.
   outputs each force flag covers.
 - **Error paths.** Note data that is lost when the code raises, such as a raw
   reply the trace was meant to keep, so the card states it on purpose.
+- **CLI help text.** Flag any card that requires exact `--help` or usage
+  output. argparse formatting differs between Python versions, so the card
+  should list the flags, which are required and their defaults instead.
 - **Checks.** The local commands in the steps must match the Done when and CI
   gate (`ruff check .`, `ruff format --check .`, `mypy src`, the offline
   pytest marker).

@@ -1,9 +1,14 @@
+import json
 from pathlib import Path
+from typing import Any
 
+import aiofiles
+import asyncstdlib as a_std
 import haystack
-from haystack import Pipeline
+import rich_struct.log
 
-from mini_rag.evaluation import evaluate_answers_async
+from mini_rag.errors import OutputAlreadyExists
+from mini_rag.evaluation import evaluate_answers_async, load_questions_async
 from mini_rag.hashing import calculate_file_sha, calculate_text_sha
 from mini_rag.haystack_pipeline.indexing import (
     DEFAULT_HAYSTACK_MANIFEST_PATH,
@@ -13,6 +18,7 @@ from mini_rag.haystack_pipeline.indexing import (
 from mini_rag.haystack_pipeline.query import (
     StructuredChatGenerator,
     build_query_pipeline_from_data,
+    load_query_pipeline,
     run_haystack_query_async,
 )
 from mini_rag.models import (
@@ -23,21 +29,10 @@ from mini_rag.models import (
 )
 from mini_rag.prompts import SYSTEM_PROMPT
 
-
-async def _run_haystack_query_async(
-    pipeline: Pipeline,
-    generator: StructuredChatGenerator,
-    question: str,
-    top_k: int,
-    min_best_score: float | None,
-) -> Answer:
-    answer, _ = await run_haystack_query_async(
-        pipeline, generator, question, top_k=top_k, min_best_score=min_best_score
-    )
-    return answer
+logger = rich_struct.log.get_logger()
 
 
-async def evaluate_haystack(
+async def evaluate_haystack_async(
     questions_path: Path,
     output_dir: Path,
     generator: StructuredChatGenerator,
@@ -48,9 +43,16 @@ async def evaluate_haystack(
     top_k: int = 5,
     min_best_score: float | None = None,
     force_overwrite: bool = False,
+    pipeline_path: Path | None = None,
+    trace_path: Path | None = None,
+    traced_question_id: str = "Q02",
 ) -> None:
     documentStoreData = load_document_data(document_path, manifest_path)
-    pipeline = build_query_pipeline_from_data(documentStoreData)
+
+    if pipeline_path is None:
+        pipeline = build_query_pipeline_from_data(documentStoreData)
+    else:
+        pipeline = load_query_pipeline(pipeline_path, documentStoreData)
 
     source_identity = documentStoreData.index_run_manifest.source_identity
 
@@ -80,11 +82,55 @@ async def evaluate_haystack(
         min_best_score=min_best_score,
     )
 
+    traced_question = None
+    traced_question_trace: dict[str, Any] | None = None
+    if trace_path is not None:
+        if trace_path.exists() and not force_overwrite:
+            raise OutputAlreadyExists(
+                f"The trace file {trace_path} already exists. Use --force-overwrite to overwrite."
+            )
+
+        questions_list = await a_std.list(load_questions_async(questions_path))
+        q_traced = next(filter(lambda q: q.id == traced_question_id, questions_list), None)
+        if q_traced is None:
+            raise ValueError(
+                f"The file {questions_path} doesn't contain question with id '{traced_question_id}'"
+            )
+        traced_question = q_traced.question
+        same_questions = list(filter(lambda q: q.question == traced_question, questions_list))
+        if len(same_questions) > 1:
+            raise ValueError(
+                f"The '{traced_question_id}' question is not unique. It's shared by {', '.join(sq.id for sq in same_questions)}"
+            )
+
+    async def answer_question_async(question: str) -> Answer:
+        nonlocal traced_question_trace
+
+        answer, trace = await run_haystack_query_async(
+            pipeline, generator, question, top_k=top_k, min_best_score=min_best_score
+        )
+        if question == traced_question:
+            traced_question_trace = trace
+
+        return answer
+
     await evaluate_answers_async(
         questions_path,
         output_dir,
-        lambda q: _run_haystack_query_async(pipeline, generator, q, top_k, min_best_score),
+        answer_question_async,
         lambda: answerEvaluationConfiguration,
         force_overwrite,
         haystack=haystackEvaluationDetails,
     )
+
+    if trace_path is not None:
+        if traced_question_trace is not None:
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiofiles.open(trace_path, mode="w", encoding="utf-8") as trace_file:
+                await trace_file.write(json.dumps(traced_question_trace, indent=2))
+            logger.info("Saved trace for {} to {}", traced_question_id, trace_path)
+        else:
+            logger.error(
+                "No trace was produced for {}. You can find the error record in `baseline.jsonl`",
+                traced_question_id,
+            )

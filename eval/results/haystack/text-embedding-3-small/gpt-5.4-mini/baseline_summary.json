@@ -4,7 +4,7 @@
     "embedding_model": "text-embedding-3-small",
     "top_k": 5,
     "chunks_sha256": "ae21249ded7290c2c064b6bd6da68358a34681603ae7d06aeb663db3cb04f051",
-    "dataset_sha256": "614fe6981f5594e7fdd8f530121b167b8039887c6ffbc571930af80c024d5669",
+    "dataset_sha256": "268f7b1440c1ac549a0c77d663cb0758452208ecfbe3259b584d058c2e679427",
     "prompt_sha256": "905c77411aa7334bd74922a19d0cc708772e69d24ca5a421bd092e626cb41558",
     "ingest_parameters": {
       "tokenizer": "text-embedding-3-small",
@@ -18,7 +18,7 @@
       ],
       "box_pattern": "^(Cross-Chapter )?Box [\\w.]+ \\|"
     },
-    "timestamp": "2026-12-08T19:10:40.234187+09:00",
+    "timestamp": "2026-12-08T22:29:20.718748+09:00",
     "concurrency": 1
   },
   "counts": {
@@ -30,8 +30,8 @@
     "answerable_citation_hits": 25
   },
   "latency_s": {
-    "mean": 2.636824516657119,
-    "max": 4.3636733999010175
+    "mean": 1.7930755800024296,
+    "max": 2.5047611999325454
   },
   "haystack": {
     "backend": "haystack",

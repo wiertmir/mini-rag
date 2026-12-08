@@ -128,8 +128,9 @@ async def evaluate_haystack_async(
             trace_path.parent.mkdir(parents=True, exist_ok=True)
             async with aiofiles.open(trace_path, mode="w", encoding="utf-8") as trace_file:
                 await trace_file.write(json.dumps(traced_question_trace, indent=2))
+            logger.info("Saved trace for {} to {}", traced_question_id, trace_path)
         else:
             logger.error(
-                "No trace was produced for {}. You can find error record in `baseline.jsonl'",
+                "No trace was produced for {}. You can find the error record in `baseline.jsonl`",
                 traced_question_id,
             )

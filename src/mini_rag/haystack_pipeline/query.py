@@ -1,5 +1,5 @@
-from pathlib import Path
 import time
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import rich_struct.log

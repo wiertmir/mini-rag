@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
-from haystack import Document, component
+from haystack import DeserializationError, Document, component
 from haystack.core.errors import PipelineRuntimeError
 from haystack.dataclasses import ChatMessage
+from haystack.document_stores.errors import DocumentStoreError
 from haystack.document_stores.in_memory import InMemoryDocumentStore
 from openai import AsyncOpenAI
 from pydantic import ValidationError
@@ -833,6 +834,140 @@ async def test_duplicate_traced_question_error_names_duplicate_ids(
     assert "Q07" in str(error.value)
     assert not output_dir.exists()
     assert not trace_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("invalid_input", "expected_error"),
+    [
+        ("missing_store", FileNotFoundError),
+        ("invalid_store", DocumentStoreError),
+        ("missing_manifest", FileNotFoundError),
+        ("invalid_manifest", ValidationError),
+        ("missing_graph", FileNotFoundError),
+        ("invalid_graph", DeserializationError),
+    ],
+)
+async def test_evaluator_invalid_setup_fails_before_writing_results(
+    persisted_query_files, monkeypatch, tmp_path, invalid_input, expected_error
+):
+    from mini_rag.haystack_pipeline import evaluation
+    from mini_rag.models import Question, QuestionType, ReviewStatusType
+
+    document_path, manifest_path = persisted_query_files
+    graph_path = tmp_path / "graph.yaml"
+    graph_path.write_text(
+        Path("config/haystack-query.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    questions_path = tmp_path / "questions.jsonl"
+    question = Question(
+        id="Q02",
+        question="Which source is being traced?",
+        type=QuestionType.SIMPLE,
+        reference_answer="The source.",
+        expected_documents=["source-a"],
+        answerable=True,
+        review_status=ReviewStatusType.DRAFT_NOT_PAGE_VERIFIED,
+    )
+    questions_path.write_text(question.model_dump_json(), encoding="utf-8")
+    output_dir = tmp_path / "results"
+    trace_path = tmp_path / "trace" / "q02.json"
+
+    if invalid_input == "missing_store":
+        document_path.unlink()
+    elif invalid_input == "invalid_store":
+        document_path.write_text("not JSON", encoding="utf-8")
+    elif invalid_input == "missing_manifest":
+        manifest_path.unlink()
+    elif invalid_input == "invalid_manifest":
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_identity"]["embedding_dimension"] = 0
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    elif invalid_input == "missing_graph":
+        graph_path.unlink()
+    else:
+        graph_path.write_text(
+            "components:\n  rogue:\n    type: os.system\n    init_parameters: {}\n"
+            "connections: []\n",
+            encoding="utf-8",
+        )
+
+    evaluate = AsyncMock()
+    monkeypatch.setattr(evaluation, "evaluate_answers_async", evaluate)
+    with pytest.raises(expected_error):
+        await evaluation.evaluate_haystack_async(
+            questions_path,
+            output_dir,
+            fake_generator(),
+            "fixture-answer",
+            document_path=document_path,
+            manifest_path=manifest_path,
+            pipeline_path=graph_path,
+            trace_path=trace_path,
+        )
+
+    evaluate.assert_not_awaited()
+    assert not output_dir.exists()
+    assert not trace_path.exists()
+
+
+async def test_q02_error_writes_error_record_but_no_trace(
+    evaluation_query_files, monkeypatch, tmp_path
+):
+    from mini_rag.haystack_pipeline import evaluation
+    from mini_rag.models import Question, QuestionType, ReviewStatusType
+
+    install_network_guard(monkeypatch)
+    document_path, manifest_path, data = evaluation_query_files
+    question = Question(
+        id="Q02",
+        question="Which source is being traced?",
+        type=QuestionType.SIMPLE,
+        reference_answer="The source.",
+        expected_documents=["source-a"],
+        answerable=True,
+        review_status=ReviewStatusType.DRAFT_NOT_PAGE_VERIFIED,
+    )
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text(question.model_dump_json(), encoding="utf-8")
+    output_dir = tmp_path / "results"
+    trace_path = tmp_path / "traces" / "q02.json"
+    pipeline = object()
+    generator = fake_generator()
+    query = AsyncMock(side_effect=ValueError("invalid query response"))
+    logger = Mock()
+    monkeypatch.setattr(evaluation, "load_document_data", Mock(return_value=data))
+    monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", Mock(return_value=pipeline))
+    monkeypatch.setattr(evaluation, "run_haystack_query_async", query)
+    monkeypatch.setattr(evaluation, "logger", logger)
+
+    await evaluation.evaluate_haystack_async(
+        questions_path,
+        output_dir,
+        generator,
+        "fixture-answer",
+        document_path=document_path,
+        manifest_path=manifest_path,
+        trace_path=trace_path,
+    )
+
+    query.assert_awaited_once_with(
+        pipeline, generator, question.question, top_k=5, min_best_score=None
+    )
+    records = [
+        json.loads(line)
+        for line in (output_dir / "baseline.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(records) == 1
+    assert records[0]["id"] == "Q02"
+    assert records[0]["error"] == "ValueError"
+    summary = json.loads((output_dir / "baseline_summary.json").read_text(encoding="utf-8"))
+    assert summary["counts"]["records"] == 1
+    assert summary["counts"]["errors"] == 1
+    assert not trace_path.exists()
+    logger.error.assert_called_once()
+    assert "no trace" in logger.error.call_args.args[0].lower()
+    assert "baseline.jsonl" in logger.error.call_args.args[0]
+    assert "Q02" in logger.error.call_args.args
 
 
 @pytest.mark.asyncio

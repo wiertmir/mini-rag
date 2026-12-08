@@ -104,8 +104,8 @@ class ThreeDimensionalEmbedder:
 
 @pytest.fixture
 def persisted_query_files(tmp_path, monkeypatch):
-    def deny_network(*args, **kwargs):
-        pytest.fail("query test attempted network access")
+    def deny_network(*_args, **_kwargs):
+        pytest.fail(f"query test attempted network access: {_args!r}, {_kwargs!r}")
 
     monkeypatch.setattr(socket.socket, "connect", deny_network)
     monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
@@ -198,8 +198,8 @@ def test_invalid_query_vector_never_reaches_retriever(persisted_query_files, mon
     pipeline = query.build_query_pipeline(*persisted_query_files)
     retriever = pipeline.get_component("retriever")
 
-    def deny_retrieval(*args, **kwargs):
-        pytest.fail("retriever must not run for an invalid query vector")
+    def deny_retrieval(*_args, **_kwargs):
+        pytest.fail(f"retriever must not run for an invalid query vector: {_args!r}, {_kwargs!r}")
 
     monkeypatch.setattr(retriever, "run", deny_retrieval)
     with pytest.raises(PipelineRuntimeError) as error:
@@ -222,8 +222,10 @@ def test_invalid_files_fail_before_pipeline_setup(
         manifest["source_identity"]["embedding_dimension"] = 0
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    def deny_embedder(*args, **kwargs):
-        pytest.fail("embedder must not be constructed when setup files are invalid")
+    def deny_embedder(*_args, **_kwargs):
+        pytest.fail(
+            f"embedder must not be constructed for invalid setup files: {_args!r}, {_kwargs!r}"
+        )
 
     monkeypatch.setattr(query, "OpenAITextEmbedder", deny_embedder)
     expected_error = ValidationError if invalid_input == "invalid_manifest" else FileNotFoundError
@@ -286,8 +288,8 @@ def test_evidence_gate_rejects_invalid_best_score(score, threshold):
 
 @pytest_asyncio.fixture
 async def ranked_pipeline(monkeypatch):
-    def deny_network(*args, **kwargs):
-        pytest.fail("query test attempted network access")
+    def deny_network(*_args, **_kwargs):
+        pytest.fail(f"query test attempted network access: {_args!r}, {_kwargs!r}")
 
     monkeypatch.setattr(socket.socket, "connect", deny_network)
     monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
@@ -331,6 +333,15 @@ class FakeGenerator:
         self.run_async = AsyncMock(
             return_value={"replies": [ChatMessage.from_assistant(text) for text in texts]}
         )
+
+    def run(
+        self,
+        messages: list[ChatMessage],
+        *,
+        generation_kwargs: dict[str, object] | None = None,
+    ) -> dict[str, list[ChatMessage]]:
+        _ = messages, generation_kwargs
+        raise AssertionError("FakeGenerator only supports async generation")
 
 
 def fake_generator(*texts: str) -> FakeGenerator:
@@ -401,8 +412,8 @@ async def test_generation_is_skipped_when_evidence_fails(ranked_pipeline, monkey
     else:
         store.delete_documents(["a_p004_c001"])
 
-    def deny_context(*args):
-        pytest.fail("context must not be built when evidence fails")
+    def deny_context(*_args):
+        pytest.fail(f"context must not be built when evidence fails: {_args!r}")
 
     monkeypatch.setattr(query, "build_context", deny_context)
     generator = fake_generator()
@@ -579,7 +590,7 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
     monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", build)
     monkeypatch.setattr(evaluation, "run_haystack_query_async", answer)
 
-    await evaluation.evaluate_haystack(
+    await evaluation.evaluate_haystack_async(
         questions_path,
         output_dir,
         generator,

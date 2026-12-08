@@ -1,7 +1,10 @@
 import json
 import socket
+import subprocess
+import sys
 from functools import wraps
 from importlib.metadata import version
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -233,6 +236,91 @@ def test_invalid_files_fail_before_pipeline_setup(
         query.build_query_pipeline(document_path, manifest_path)
 
 
+def test_committed_query_graph_reloads_in_clean_offline_process(persisted_query_files):
+    document_path, manifest_path = persisted_query_files
+    script = r"""
+import asyncio
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+for key in list(os.environ):
+    if key.endswith("API_KEY"):
+        os.environ.pop(key)
+os.environ["HAYSTACK_TELEMETRY_ENABLED"] = "false"
+
+def deny_network(*args, **kwargs):
+    raise AssertionError("Saved query graph attempted network access")
+
+socket.socket.connect = deny_network
+socket.socket.connect_ex = deny_network
+socket.create_connection = deny_network
+socket.getaddrinfo = deny_network
+
+from mini_rag.haystack_pipeline.query import load_query_pipeline
+from mini_rag.haystack_pipeline.indexing import load_document_data
+
+data = load_document_data(Path(sys.argv[1]), Path(sys.argv[2]))
+pipeline = load_query_pipeline(Path("config/haystack-query.yaml"), data)
+embedder = pipeline.get_component("query_embedder")
+embedder.run = lambda text: {"embedding": [1.0, 0.0, 0.0]}
+
+retriever = pipeline.get_component("retriever")
+validator = pipeline.get_component("validator")
+tracer = pipeline.get_component("tracer")
+identity = data.index_run_manifest.source_identity
+assert retriever.document_store is data.store
+assert retriever.scale_score is False
+assert embedder.model == identity.embedding_model
+assert validator.expected_dimension == identity.embedding_dimension
+assert tracer.source_identity == identity
+
+result = asyncio.run(
+    pipeline.run_async(
+        data={
+            "query_embedder": {"text": "offline question"},
+            "tracer": {"question": "offline question", "top_k": 5},
+            "retriever": {"top_k": 5},
+        }
+    )
+)
+assert [doc.id for doc in result["tracer"]["documents"]] == [
+    "same",
+    "orthogonal",
+    "opposite",
+]
+assert all(
+    abs(actual - expected) < 1e-9
+    for actual, expected in zip(
+        [doc.score for doc in result["tracer"]["documents"]],
+        [1.0, 0.0, -1.0],
+        strict=True,
+    )
+)
+assert all(
+    abs(actual - expected) < 1e-9
+    for actual, expected in zip(
+        [hit["score"] for hit in result["tracer"]["trace"]["hits"]],
+        [1.0, 0.0, -1.0],
+        strict=True,
+    )
+)
+print("saved query graph reload passed")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(document_path), str(manifest_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "saved query graph reload passed" in result.stdout
+
+
 @pytest.mark.parametrize(
     ("scores", "threshold", "decision"),
     [
@@ -373,6 +461,12 @@ async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citation
         "generation_kwargs": {"response_format": LlmAnswer}
     }
     assert [message.role.value for message in messages] == ["system", "user"]
+    assert isinstance(trace["answer"], dict)
+    assert trace["answer"] == answer.model_dump(mode="json")
+    assert trace["raw_reply"] == reply.model_dump_json()
+    assert trace["prompt_chars"] == len(messages[1].text)
+    assert set(trace["timings_s"]) == {"retrieval", "generation"}
+    assert all(value >= 0.0 for value in trace["timings_s"].values())
 
     # Snapshot of the rendered Week 1 template, including its delimiters and blank lines.
     context = (
@@ -422,6 +516,12 @@ async def test_generation_is_skipped_when_evidence_fails(ranked_pipeline, monkey
     )
     generator.run_async.assert_not_awaited()
     assert trace["evidence_gate"]["decision"] == decision
+    assert isinstance(trace["answer"], dict)
+    assert trace["answer"] == answer.model_dump(mode="json")
+    assert trace["prompt_chars"] is None
+    assert trace["raw_reply"] is None
+    assert set(trace["timings_s"]) == {"retrieval"}
+    assert trace["timings_s"]["retrieval"] >= 0.0
     assert answer.insufficient_evidence and not answer.citations
     assert answer.retrieved_chunk_ids == (
         [] if decision == "empty" else ["b_p007_c001", "c_p010_c001"]
@@ -647,3 +747,88 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
         "store_sha256": calculate_file_sha(document_path),
         "min_best_score": 0.8,
     }
+
+
+async def test_duplicate_traced_question_error_names_duplicate_ids(
+    persisted_query_files, monkeypatch, tmp_path
+):
+    from mini_rag.haystack_pipeline import evaluation
+    from mini_rag.models import Question, QuestionType, ReviewStatusType
+
+    document_path, manifest_path = persisted_query_files
+    questions_path = tmp_path / "questions.jsonl"
+    output_dir = tmp_path / "results"
+    trace_path = tmp_path / "traces" / "q02.json"
+    questions = [
+        Question(
+            id=question_id,
+            question="Repeated question text",
+            type=QuestionType.SIMPLE,
+            reference_answer="Fact.",
+            expected_documents=["a"],
+            answerable=True,
+            review_status=ReviewStatusType.DRAFT_NOT_PAGE_VERIFIED,
+        )
+        for question_id in ("Q02", "Q07")
+    ]
+    questions_path.write_text(
+        "\n".join(question.model_dump_json() for question in questions), encoding="utf-8"
+    )
+    monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", Mock(return_value=object()))
+
+    with pytest.raises(ValueError) as error:
+        await evaluation.evaluate_haystack_async(
+            questions_path,
+            output_dir,
+            fake_generator(),
+            "fixture-answer",
+            document_path=document_path,
+            manifest_path=manifest_path,
+            trace_path=trace_path,
+        )
+
+    assert "Q02" in str(error.value)
+    assert "Q07" in str(error.value)
+    assert not output_dir.exists()
+    assert not trace_path.exists()
+
+
+def test_haystack_evaluator_cli_help_matches_issue_contract():
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "eval/run_haystack.py", "--help"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    expected = """usage: run_haystack.py [-h] --pipeline PIPELINE --store STORE --manifest MANIFEST
+                       --questions QUESTIONS --output-dir OUTPUT_DIR --answer-model ANSWER_MODEL
+                       [--top-k TOP_K] [--min-best-score MIN_BEST_SCORE] [--trace TRACE]
+                       [--force-overwrite]
+
+Evaluates answers from the saved Haystack query graph against a set of questions and expected
+answers
+
+options:
+  -h, --help            show this help message and exit
+  --pipeline PIPELINE   Path to the saved query graph YAML, e.g. 'config/haystack-query.yaml'
+  --store STORE         Path to the persisted Haystack document store
+  --manifest MANIFEST   Path to the index run manifest of that store
+  --questions QUESTIONS
+                        Path to the file with questions and answers
+  --output-dir OUTPUT_DIR
+                        Results directory
+  --answer-model ANSWER_MODEL
+                        OpenAI model to use to answer questions
+  --top-k TOP_K         How many search results to use in the question context. Default: 5
+  --min-best-score MIN_BEST_SCORE
+                        Refuse to answer when the best retrieval score is below this value.
+                        Default: no threshold
+  --trace TRACE         Save the Q02 query trace to this JSON file. Default: no trace
+  --force-overwrite     If set, existing results and trace will be overwritten
+"""
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == expected
+    assert result.stderr == ""

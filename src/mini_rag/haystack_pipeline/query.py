@@ -120,9 +120,9 @@ async def run_haystack_query_async(
         raise ValueError("Haystack generator must return exactly one non-empty reply")
 
     new_trace["raw_reply"] = reply_txt
-    answer = LlmAnswer.model_validate_json(reply_txt)
+    llm_answer = LlmAnswer.model_validate_json(reply_txt)
 
-    resolved_citations = resolve_citations(answer, ref_map)
+    resolved_citations = resolve_citations(llm_answer, ref_map)
 
     if resolved_citations.non_empty_citations_error:
         logger.error("LLM failed to answer the question, but still returned non-empty cited refs")
@@ -138,9 +138,9 @@ async def run_haystack_query_async(
         )
 
     answer = Answer(
-        answer=answer.answer,
+        answer=llm_answer.answer,
         citations=resolved_citations.resolved_citations,
-        insufficient_evidence=answer.insufficient_evidence,
+        insufficient_evidence=llm_answer.insufficient_evidence,
         retrieved_chunk_ids=[doc.id for doc in documents],
     )
     new_trace["answer"] = answer.model_dump_json()

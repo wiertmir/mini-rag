@@ -106,6 +106,30 @@ class ThreeDimensionalEmbedder:
 
 
 @pytest.fixture
+def evaluation_query_files(tmp_path):
+    document_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "manifest.json"
+    document_path.write_text("offline store fixture", encoding="utf-8")
+    manifest_path.write_text("offline manifest fixture", encoding="utf-8")
+    source_identity = SimpleNamespace(
+        embedding_model="fixture-model",
+        chunks_sha256="a" * 64,
+        embeddings_sha256="b" * 64,
+        ingest_parameters=SimpleNamespace(
+            tokenizer="test",
+            strategy="sections",
+            chunk_size=600,
+            chunk_overlap=90,
+            min_chunk_tokens=0,
+            skip_patterns=[],
+            box_pattern=None,
+        ),
+    )
+    data = SimpleNamespace(index_run_manifest=SimpleNamespace(source_identity=source_identity))
+    return document_path, manifest_path, data
+
+
+@pytest.fixture
 def persisted_query_files(tmp_path, monkeypatch):
     def deny_network(*_args, **_kwargs):
         pytest.fail(f"query test attempted network access: {_args!r}, {_kwargs!r}")
@@ -251,6 +275,9 @@ for key in list(os.environ):
         os.environ.pop(key)
 os.environ["HAYSTACK_TELEMETRY_ENABLED"] = "false"
 
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 def deny_network(*args, **kwargs):
     raise AssertionError("Saved query graph attempted network access")
 
@@ -265,6 +292,14 @@ from mini_rag.haystack_pipeline.indexing import load_document_data
 data = load_document_data(Path(sys.argv[1]), Path(sys.argv[2]))
 pipeline = load_query_pipeline(Path("config/haystack-query.yaml"), data)
 embedder = pipeline.get_component("query_embedder")
+async def skip_embedder_warm_up():
+    return None
+
+async def embed_offline(text):
+    return {"embedding": [1.0, 0.0, 0.0]}
+
+embedder.warm_up_async = skip_embedder_warm_up
+embedder.run_async = embed_offline
 embedder.run = lambda text: {"embedding": [1.0, 0.0, 0.0]}
 
 retriever = pipeline.get_component("retriever")
@@ -277,7 +312,7 @@ assert embedder.model == identity.embedding_model
 assert validator.expected_dimension == identity.embedding_dimension
 assert tracer.source_identity == identity
 
-result = asyncio.run(
+result = loop.run_until_complete(
     pipeline.run_async(
         data={
             "query_embedder": {"text": "offline question"},
@@ -286,6 +321,7 @@ result = asyncio.run(
         }
     )
 )
+loop.close()
 assert [doc.id for doc in result["tracer"]["documents"]] == [
     "same",
     "orthogonal",
@@ -434,6 +470,16 @@ class FakeGenerator:
 
 def fake_generator(*texts: str) -> FakeGenerator:
     return FakeGenerator(*texts)
+
+
+def install_network_guard(monkeypatch):
+    def deny_network(*args, **kwargs):
+        pytest.fail(f"async query test attempted network access: {args!r}, {kwargs!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setattr(socket, "create_connection", deny_network)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
 
 
 async def test_generation_preserves_week_one_prompt_and_resolves_ranked_citations(
@@ -750,12 +796,13 @@ async def test_evaluate_haystack_reuses_one_persisted_pipeline(
 
 
 async def test_duplicate_traced_question_error_names_duplicate_ids(
-    persisted_query_files, monkeypatch, tmp_path
+    evaluation_query_files, monkeypatch, tmp_path
 ):
     from mini_rag.haystack_pipeline import evaluation
     from mini_rag.models import Question, QuestionType, ReviewStatusType
 
-    document_path, manifest_path = persisted_query_files
+    install_network_guard(monkeypatch)
+    document_path, manifest_path, data = evaluation_query_files
     questions_path = tmp_path / "questions.jsonl"
     output_dir = tmp_path / "results"
     trace_path = tmp_path / "traces" / "q02.json"
@@ -775,6 +822,7 @@ async def test_duplicate_traced_question_error_names_duplicate_ids(
         "\n".join(question.model_dump_json() for question in questions), encoding="utf-8"
     )
     monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", Mock(return_value=object()))
+    monkeypatch.setattr(evaluation, "load_document_data", Mock(return_value=data))
 
     with pytest.raises(ValueError) as error:
         await evaluation.evaluate_haystack_async(
@@ -791,6 +839,74 @@ async def test_duplicate_traced_question_error_names_duplicate_ids(
     assert "Q07" in str(error.value)
     assert not output_dir.exists()
     assert not trace_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_q02_trace_is_saved_from_its_single_evaluation_query(
+    evaluation_query_files, monkeypatch, tmp_path
+):
+    from mini_rag.haystack_pipeline import evaluation
+    from mini_rag.models import Answer, Question, QuestionType, ReviewStatusType
+
+    install_network_guard(monkeypatch)
+    document_path, manifest_path, data = evaluation_query_files
+    question_text = "Which source is being traced?"
+    question = Question(
+        id="Q02",
+        question=question_text,
+        type=QuestionType.SIMPLE,
+        reference_answer="The source.",
+        expected_documents=["source-a"],
+        answerable=True,
+        review_status=ReviewStatusType.DRAFT_NOT_PAGE_VERIFIED,
+    )
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text(question.model_dump_json(), encoding="utf-8")
+    output_dir = tmp_path / "results"
+    trace_path = tmp_path / "traces" / "q02.json"
+    pipeline = object()
+    generator = fake_generator()
+    answer = Answer(
+        answer="Not enough evidence.",
+        citations=[],
+        insufficient_evidence=True,
+        retrieved_chunk_ids=[],
+    )
+    trace = {
+        "question": question_text,
+        "evidence_gate": {"decision": "empty"},
+        "answer": answer.model_dump(mode="json"),
+    }
+    query = AsyncMock(return_value=(answer, trace))
+    monkeypatch.setattr(evaluation, "load_document_data", Mock(return_value=data))
+    monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", Mock(return_value=pipeline))
+    monkeypatch.setattr(evaluation, "run_haystack_query_async", query)
+
+    await evaluation.evaluate_haystack_async(
+        questions_path,
+        output_dir,
+        generator,
+        "fixture-answer",
+        document_path=document_path,
+        manifest_path=manifest_path,
+        trace_path=trace_path,
+    )
+
+    query.assert_awaited_once_with(pipeline, generator, question_text, top_k=5, min_best_score=None)
+    saved_trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    assert saved_trace == trace
+    assert saved_trace["answer"] == answer.model_dump(mode="json")
+    assert trace_path.parent.is_dir()
+    baseline_record = json.loads(
+        (output_dir / "baseline.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert baseline_record["id"] == "Q02"
+    assert baseline_record["answer"] == answer.answer
+    assert baseline_record["citations"] == [
+        citation.model_dump(mode="json") for citation in answer.citations
+    ]
+    assert baseline_record["insufficient_evidence"] == answer.insufficient_evidence
+    assert baseline_record["retrieved_chunk_ids"] == answer.retrieved_chunk_ids
 
 
 def test_haystack_evaluator_cli_help_matches_issue_contract():

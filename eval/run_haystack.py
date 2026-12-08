@@ -9,10 +9,6 @@ from haystack.components.generators.chat import OpenAIChatGenerator
 from openai import OpenAIError
 
 from mini_rag.haystack_pipeline.evaluation import evaluate_haystack_async
-from mini_rag.haystack_pipeline.indexing import (
-    DEFAULT_HAYSTACK_MANIFEST_PATH,
-    DEFAULT_HAYSTACK_STORE_PATH,
-)
 from mini_rag.helpers import ErrorHandler
 
 logger = rich_struct.log.get_logger()
@@ -20,38 +16,52 @@ logger = rich_struct.log.get_logger()
 
 async def _run_async(argv: Sequence[str] | None = None):
     parser = argparse.ArgumentParser(
-        description="Evaluates answers from the saved Haystack query graph against a set of questions and expected answers"
+        description=(
+            "Evaluates answers from the saved Haystack query graph against a set of questions and expected\n"
+            "answers"
+        ),
+        formatter_class=lambda prog: argparse.RawTextHelpFormatter(prog, width=100),
     )
     parser.add_argument(
         "--pipeline",
         type=str,
+        required=True,
         help="Path to the saved query graph YAML, e.g. 'config/haystack-query.yaml'",
     )
-    parser.add_argument("--store", type=str, help="Path to the persisted Haystack document store")
-    parser.add_argument("--manifest", type=str, help="Path to the index run manifest of that store")
+    parser.add_argument(
+        "--store", type=str, required=True, help="Path to the persisted Haystack document store"
+    )
+    parser.add_argument(
+        "--manifest", type=str, required=True, help="Path to the index run manifest of that store"
+    )
     parser.add_argument(
         "--questions", type=str, required=True, help="Path to the file with questions and answers"
     )
     parser.add_argument("--output-dir", type=str, required=True, help="Results directory")
     parser.add_argument(
-        "--answer-model", type=str, required=True, help="Open AI model to use to answer questions"
+        "--answer-model", type=str, required=True, help="OpenAI model to use to answer questions"
     )
     parser.add_argument(
         "--top-k",
         type=int,
         default=5,
-        help="How many search results to use in the question context",
+        help="How many search results to use in the question context. Default: 5",
     )
     parser.add_argument(
         "--min-best-score",
         type=float,
         default=None,
-        help=" Refuse to answer when the best retrieval score is below this value",
+        help=(
+            "Refuse to answer when the best retrieval score is below this value.\n"
+            "Default: no threshold"
+        ),
     )
     parser.add_argument(
-        "--trace", type=str, default=None, help="Save the query trace to this JSON file"
+        "--trace",
+        type=str,
+        default=None,
+        help="Save the Q02 query trace to this JSON file. Default: no trace",
     )
-    parser.add_argument("--traced-question-id", type=str, default="Q02")
     parser.add_argument(
         "--force-overwrite",
         action="store_true",
@@ -71,17 +81,11 @@ async def _run_async(argv: Sequence[str] | None = None):
     )
     logger.info("\t ... with top-k={}", args.top_k)
 
-    pipeline_path = None
-    if args.pipeline is not None:
-        pipeline_path = Path(args.pipeline)
-        logger.info("\t ... using pipeline saved at {}", pipeline_path)
-    store_path = DEFAULT_HAYSTACK_STORE_PATH
-    if args.store is not None:
-        store_path = Path(args.store)
+    pipeline_path = Path(args.pipeline)
+    logger.info("\t ... using pipeline saved at {}", pipeline_path)
+    store_path = Path(args.store)
     logger.info("\t ... using Haystack document store saved at {}", store_path)
-    manifest_path = DEFAULT_HAYSTACK_MANIFEST_PATH
-    if args.manifest is not None:
-        manifest_path = Path(args.manifest)
+    manifest_path = Path(args.manifest)
     logger.info("\t ... using index run manifest from {}", manifest_path)
     if args.min_best_score is not None:
         logger.info("\t ... with min_best_score={}", args.min_best_score)
@@ -90,8 +94,7 @@ async def _run_async(argv: Sequence[str] | None = None):
     if args.trace is not None:
         trace_path = Path(args.trace)
         logger.info(
-            "\t ... with {}'s question query trace being saved to {}",
-            args.traced_question_id,
+            "\t ... with Q02's question query trace being saved to {}",
             trace_path,
         )
 
@@ -109,7 +112,6 @@ async def _run_async(argv: Sequence[str] | None = None):
         min_best_score=args.min_best_score,
         force_overwrite=args.force_overwrite,
         trace_path=trace_path,
-        traced_question_id=args.traced_question_id,
     )
 
 

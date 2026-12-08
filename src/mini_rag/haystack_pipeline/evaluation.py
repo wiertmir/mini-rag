@@ -100,7 +100,7 @@ async def evaluate_haystack_async(
         same_questions = list(filter(lambda q: q.question == traced_question, questions_list))
         if len(same_questions) > 1:
             raise ValueError(
-                f"The '{traced_question_id}' question is not unique. It's shared by {', '.join(sq.question for sq in same_questions)}"
+                f"The '{traced_question_id}' question is not unique. It's shared by {', '.join(sq.id for sq in same_questions)}"
             )
 
     async def answer_question_async(question: str) -> Answer:

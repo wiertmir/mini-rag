@@ -95,7 +95,7 @@ async def run_haystack_query_async(
     if failed_answer is not None:
         new_trace["prompt_chars"] = None
         new_trace["raw_reply"] = None
-        new_trace["answer"] = failed_answer.model_dump_json()
+        new_trace["answer"] = failed_answer.model_dump(mode="json")
         new_trace["timings_s"] = {"retrieval": retrieval_in_secs}
         return failed_answer, new_trace
 
@@ -143,7 +143,7 @@ async def run_haystack_query_async(
         insufficient_evidence=llm_answer.insufficient_evidence,
         retrieved_chunk_ids=[doc.id for doc in documents],
     )
-    new_trace["answer"] = answer.model_dump_json()
+    new_trace["answer"] = answer.model_dump(mode="json")
     new_trace["timings_s"] = {"retrieval": retrieval_in_secs, "generation": generation_in_s}
 
     return answer, new_trace

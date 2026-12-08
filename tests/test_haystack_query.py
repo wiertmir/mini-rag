@@ -105,8 +105,8 @@ class ThreeDimensionalEmbedder:
         return {"embedding": [1.0, 0.0, 0.0] if text == "question" else [1.0, 0.0]}
 
 
-@pytest.fixture
-def persisted_query_files(tmp_path, monkeypatch):
+@pytest_asyncio.fixture
+async def persisted_query_files(tmp_path, monkeypatch):
     def deny_network(*_args, **_kwargs):
         pytest.fail(f"query test attempted network access: {_args!r}, {_kwargs!r}")
 
@@ -141,8 +141,8 @@ def persisted_query_files(tmp_path, monkeypatch):
                 "duplicate_policy": "overwrite",
                 "rebuild": True,
                 "source_identity": {
-                    "chunks_sha256": "chunks",
-                    "embeddings_sha256": "embeddings",
+                    "chunks_sha256": "a" * 64,
+                    "embeddings_sha256": "b" * 64,
                     "embedding_model": "fixture-model",
                     "embedding_dimension": 3,
                     "ingest_parameters": {
@@ -245,6 +245,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+from unittest.mock import AsyncMock
 
 for key in list(os.environ):
     if key.endswith("API_KEY"):
@@ -254,60 +255,65 @@ os.environ["HAYSTACK_TELEMETRY_ENABLED"] = "false"
 def deny_network(*args, **kwargs):
     raise AssertionError("Saved query graph attempted network access")
 
-socket.socket.connect = deny_network
-socket.socket.connect_ex = deny_network
-socket.create_connection = deny_network
-socket.getaddrinfo = deny_network
-
 from mini_rag.haystack_pipeline.query import load_query_pipeline
 from mini_rag.haystack_pipeline.indexing import load_document_data
 
-data = load_document_data(Path(sys.argv[1]), Path(sys.argv[2]))
-pipeline = load_query_pipeline(Path("config/haystack-query.yaml"), data)
-embedder = pipeline.get_component("query_embedder")
-embedder.run = lambda text: {"embedding": [1.0, 0.0, 0.0]}
 
-retriever = pipeline.get_component("retriever")
-validator = pipeline.get_component("validator")
-tracer = pipeline.get_component("tracer")
-identity = data.index_run_manifest.source_identity
-assert retriever.document_store is data.store
-assert retriever.scale_score is False
-assert embedder.model == identity.embedding_model
-assert validator.expected_dimension == identity.embedding_dimension
-assert tracer.source_identity == identity
+async def main():
+    # Initialize asyncio before blocking the Windows loopback socketpair.
+    socket.socket.connect = deny_network
+    socket.socket.connect_ex = deny_network
+    socket.create_connection = deny_network
+    socket.getaddrinfo = deny_network
 
-result = asyncio.run(
-    pipeline.run_async(
+    data = load_document_data(Path(sys.argv[1]), Path(sys.argv[2]))
+    pipeline = load_query_pipeline(Path("config/haystack-query.yaml"), data)
+    embedder = pipeline.get_component("query_embedder")
+    embedder.warm_up_async = AsyncMock()
+    embedder.run_async = AsyncMock(return_value={"embedding": [1.0, 0.0, 0.0]})
+
+    retriever = pipeline.get_component("retriever")
+    validator = pipeline.get_component("validator")
+    tracer = pipeline.get_component("tracer")
+    identity = data.index_run_manifest.source_identity
+    assert retriever.document_store is data.store
+    assert retriever.scale_score is False
+    assert embedder.model == identity.embedding_model
+    assert validator.expected_dimension == identity.embedding_dimension
+    assert tracer.source_identity == identity
+
+    result = await pipeline.run_async(
         data={
             "query_embedder": {"text": "offline question"},
             "tracer": {"question": "offline question", "top_k": 5},
             "retriever": {"top_k": 5},
         }
     )
-)
-assert [doc.id for doc in result["tracer"]["documents"]] == [
-    "same",
-    "orthogonal",
-    "opposite",
-]
-assert all(
-    abs(actual - expected) < 1e-9
-    for actual, expected in zip(
-        [doc.score for doc in result["tracer"]["documents"]],
-        [1.0, 0.0, -1.0],
-        strict=True,
+    assert [doc.id for doc in result["tracer"]["documents"]] == [
+        "same",
+        "orthogonal",
+        "opposite",
+    ]
+    assert all(
+        abs(actual - expected) < 1e-9
+        for actual, expected in zip(
+            [doc.score for doc in result["tracer"]["documents"]],
+            [1.0, 0.0, -1.0],
+            strict=True,
+        )
     )
-)
-assert all(
-    abs(actual - expected) < 1e-9
-    for actual, expected in zip(
-        [hit["score"] for hit in result["tracer"]["trace"]["hits"]],
-        [1.0, 0.0, -1.0],
-        strict=True,
+    assert all(
+        abs(actual - expected) < 1e-9
+        for actual, expected in zip(
+            [hit["score"] for hit in result["tracer"]["trace"]["hits"]],
+            [1.0, 0.0, -1.0],
+            strict=True,
+        )
     )
-)
-print("saved query graph reload passed")
+    print("saved query graph reload passed")
+
+
+asyncio.run(main())
 """
     result = subprocess.run(
         [sys.executable, "-c", script, str(document_path), str(manifest_path)],

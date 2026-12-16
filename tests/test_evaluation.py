@@ -550,7 +550,9 @@ async def test_baseline_preserves_existing_reference_without_explicit_overwrite(
     "relative",
     [
         str(path.relative_to(REPO_ROOT))
-        for path in sorted((REPO_ROOT / "eval/results").glob("*/*/baseline_summary.json"))
+        # Include historical runs and the new plain-Python layout, not Haystack.
+        for root in (REPO_ROOT / "eval/results", REPO_ROOT / "eval/results/plain-python")
+        for path in sorted(root.glob("*/*/baseline_summary.json"))
     ],
 )
 @pytest.mark.parametrize("checkout_newline", [b"\n", b"\r\n"], ids=["LF", "CRLF"])

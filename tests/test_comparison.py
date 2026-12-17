@@ -519,7 +519,7 @@ def test_newline_only_dataset_change_changes_the_required_hash(tmp_path: Path) -
     questions = [_question(i) for i in SOURCE.split()]
     lf_path = tmp_path / "questions-lf.jsonl"
     crlf_path = tmp_path / "questions-crlf.jsonl"
-    lf_path.write_text("".join(question.model_dump_json() + "\n" for question in questions))
+    lf_path.write_bytes("".join(question.model_dump_json() + "\n" for question in questions).encode())
     crlf_path.write_bytes(lf_path.read_bytes().replace(b"\n", b"\r\n"))
     lf_hash = calculate_file_sha(lf_path)
     crlf_hash = calculate_file_sha(crlf_path)

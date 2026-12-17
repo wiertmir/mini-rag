@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 class ChunkReadError(ValueError):
@@ -82,3 +84,26 @@ class NotInitializedError(Exception):
 
 class OutputAlreadyExists(FileExistsError):
     """Raised when baseline evaluation output already exists."""
+
+
+class InputContentError(ValueError):
+    """Raised when content of the file is invalid"""
+
+
+@dataclass(frozen=True)
+class MismatchDetail:
+    field: str
+    expected_value: Any
+    actual_value: Any
+
+
+class ComparisonMismatchError(ValueError):
+    """It is raised when two runs must not be compared"""
+
+    def __init__(self, details: list[MismatchDetail]):
+        self._details = details
+        super().__init__(
+            "\n".join(
+                f"{d.field}: '{d.expected_value}' <-> '{d.actual_value}'" for d in self._details
+            )
+        )

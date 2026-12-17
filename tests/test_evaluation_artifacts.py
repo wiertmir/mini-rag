@@ -78,12 +78,14 @@ def _write_run(
         if records_text is not None
         else "".join(record.model_dump_json() + "\n" for record in valid_records),
         encoding="utf-8",
+        newline="",
     )
     (directory / "baseline_summary.json").write_text(
         summary_text
         if summary_text is not None
         else (summary or _summary(valid_records)).model_dump_json(),
         encoding="utf-8",
+        newline="",
     )
 
 

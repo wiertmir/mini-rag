@@ -100,9 +100,7 @@ def _with_configuration(run: EvaluationRun, **updates: object) -> EvaluationRun:
     return run.model_copy(update={"summary": summary})
 
 
-def _with_record(
-    run: EvaluationRun, record_id: str, **updates: object
-) -> EvaluationRun:
+def _with_record(run: EvaluationRun, record_id: str, **updates: object) -> EvaluationRun:
     records = [
         record.model_copy(update=updates) if record.id == record_id else record
         for record in run.records
@@ -325,9 +323,7 @@ def test_ingest_parameters_difference_is_one_configuration_mismatch(tmp_path: Pa
     ingest = reference.summary.configuration.ingest_parameters.model_copy(
         update={"skip_patterns": ["^new"]}
     )
-    candidate = _with_configuration(
-        _run(tmp_path / "candidate", SOURCE), ingest_parameters=ingest
-    )
+    candidate = _with_configuration(_run(tmp_path / "candidate", SOURCE), ingest_parameters=ingest)
 
     with pytest.raises(ComparisonMismatchError) as error:
         check_comparable(reference, candidate, [_question(i) for i in SOURCE.split()], DATASET)

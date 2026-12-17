@@ -87,23 +87,33 @@ class OutputAlreadyExists(FileExistsError):
 
 
 class InputContentError(ValueError):
-    """Raised when content of the file is invalid"""
+    """Raised when the content of an input file is invalid."""
 
 
 @dataclass(frozen=True)
 class MismatchDetail:
+    """One reason why two evaluation runs must not be compared.
+
+    ``None`` means there is no value, for example no matching record.
+    """
+
     field: str
     expected_value: Any
     actual_value: Any
 
 
 class ComparisonMismatchError(ValueError):
-    """It is raised when two runs must not be compared"""
+    """Raised when two evaluation runs must not be compared.
+
+    The message lists every mismatch, one per line, with the field and both values.
+    """
 
     def __init__(self, details: list[MismatchDetail]):
         self._details = details
         super().__init__(
-            "\n".join(
-                f"{d.field}: '{d.expected_value}' <-> '{d.actual_value}'" for d in self._details
+            "Evaluation runs are not comparable:\n"
+            + "\n".join(
+                f"{d.field}: expected {d.expected_value!r}, got {d.actual_value!r}"
+                for d in self._details
             )
         )

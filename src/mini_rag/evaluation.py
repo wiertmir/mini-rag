@@ -1,5 +1,4 @@
 import time
-from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
@@ -9,7 +8,7 @@ import aiofiles
 import rich_struct.log
 
 from mini_rag.ask import InvalidCitationError, ask_async
-from mini_rag.errors import InputContentError, OutputAlreadyExists
+from mini_rag.errors import OutputAlreadyExists
 from mini_rag.hashing import calculate_file_sha, calculate_text_sha
 from mini_rag.llm import AnswerGenerator, Retriever
 from mini_rag.models import (
@@ -103,11 +102,12 @@ async def baseline_evaluation_loop(
     )
 
 
-def verify_questions_are_unique(questions: Sequence[Question]):
-    question_id_counter = Counter(q.id for q in questions)
-    duplicate_id = next((k for k, v in question_id_counter.items() if v > 1), None)
-    if duplicate_id is not None:
-        raise InputContentError(f"Question ids are not unique: '{duplicate_id}'")
+def verify_questions_are_unique(questions: Iterable[Question], source: Path) -> None:
+    seen_ids: set[str] = set()
+    for question in questions:
+        if question.id in seen_ids:
+            raise ValueError(f"{source}: question id '{question.id}' is not unique")
+        seen_ids.add(question.id)
 
 
 async def evaluate_answers_async(
@@ -120,10 +120,9 @@ async def evaluate_answers_async(
     haystack: HaystackEvaluationDetails | None = None,
 ) -> None:
     logger.info("Loading questions from {}", questions_path)
-    questions_iter = load_questions_async(questions_path)
-    questions = [question async for question in questions_iter]
-
-    verify_questions_are_unique(questions)
+    # Load and validate every question before any answer call or output change.
+    questions = [question async for question in load_questions_async(questions_path)]
+    verify_questions_are_unique(questions, questions_path)
 
     output_dir = portable_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -148,7 +147,6 @@ async def evaluate_answers_async(
         answerable_count = 0
         answerable_hit_count = 0
         latencies: list[float] = []
-
         for question in questions:
             record_count += 1
             start_time = time.perf_counter()

@@ -836,6 +836,71 @@ async def test_duplicate_traced_question_error_names_duplicate_ids(
     assert not trace_path.exists()
 
 
+async def test_haystack_rejects_duplicate_non_traced_id_before_query_or_file_changes(
+    evaluation_query_files, monkeypatch, tmp_path
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from mini_rag.haystack_pipeline import evaluation
+    from mini_rag.models import Question, QuestionType, ReviewStatusType
+
+    install_network_guard(monkeypatch)
+    document_path, manifest_path, data = evaluation_query_files
+    questions_path = tmp_path / "questions.jsonl"
+    output_dir = tmp_path / "results"
+    trace_path = tmp_path / "traces" / "q02.json"
+    questions = [
+        Question(
+            id=question_id,
+            question=question_text,
+            type=QuestionType.SIMPLE,
+            reference_answer="Fact.",
+            expected_documents=["a"],
+            answerable=True,
+            review_status=ReviewStatusType.DRAFT_NOT_PAGE_VERIFIED,
+        )
+        for question_id, question_text in (
+            ("Q01", "First unique text"),
+            ("Q02", "Traced question"),
+            ("Q01", "Repeated final ID"),
+        )
+    ]
+    questions_path.write_text(
+        "".join(question.model_dump_json() + "\n" for question in questions),
+        encoding="utf-8",
+    )
+    output_dir.mkdir()
+    existing_files = {
+        "baseline.jsonl": b"old records\n",
+        "baseline_summary.json": b"old summary\n",
+    }
+    for name, content in existing_files.items():
+        (output_dir / name).write_bytes(content)
+    trace_path.parent.mkdir()
+    trace_path.write_bytes(b"old trace\n")
+
+    monkeypatch.setattr(evaluation, "build_query_pipeline_from_data", Mock(return_value=object()))
+    monkeypatch.setattr(evaluation, "load_document_data", Mock(return_value=data))
+    query = AsyncMock()
+    monkeypatch.setattr(evaluation, "run_haystack_query_async", query)
+
+    with pytest.raises(ValueError, match="Q01"):
+        await evaluation.evaluate_haystack_async(
+            questions_path,
+            output_dir,
+            fake_generator(),
+            "fixture-answer",
+            document_path=document_path,
+            manifest_path=manifest_path,
+            force_overwrite=True,
+            trace_path=trace_path,
+        )
+
+    query.assert_not_awaited()
+    assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == existing_files
+    assert trace_path.read_bytes() == b"old trace\n"
+
+
 @pytest.mark.parametrize(
     ("invalid_input", "expected_error"),
     [

@@ -458,6 +458,58 @@ async def test_baseline_continues_after_error_and_stores_exception_class_name(
     assert records[1]["error"] == type(error).__name__
 
 
+@pytest.mark.parametrize(
+    "preexisting_output", [False, True], ids=["new-output", "forced-overwrite"]
+)
+async def test_baseline_rejects_duplicate_id_before_answering_or_changing_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preexisting_output: bool,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from mini_rag import evaluation
+
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text(
+        "".join(
+            json.dumps(question_dict(id=question_id)) + "\n"
+            for question_id in ("Q01", "Q02", "Q01")
+        ),
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "results"
+    trace_path = output_dir / "trace.json"
+    original_files = {
+        "baseline.jsonl": b"old records\n",
+        "baseline_summary.json": b"old summary\n",
+        "trace.json": b"old trace\n",
+    }
+    if preexisting_output:
+        output_dir.mkdir()
+        for name, content in original_files.items():
+            (output_dir / name).write_bytes(content)
+
+    ask = AsyncMock(return_value=baseline_answer())
+    monkeypatch.setattr(evaluation, "ask_async", ask)
+
+    with pytest.raises(ValueError, match="Q01"):
+        await evaluation.baseline_evaluation_loop(
+            questions_path,
+            output_dir,
+            *baseline_dependencies(),
+            2,
+            preexisting_output,
+        )
+
+    ask.assert_not_awaited()
+    if preexisting_output:
+        assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == original_files
+        assert trace_path.read_bytes() == original_files["trace.json"]
+    else:
+        assert not output_dir.exists()
+
+
 async def test_baseline_summary_counts_hits_refusals_errors_and_all_latencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

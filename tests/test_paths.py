@@ -76,6 +76,7 @@ async def test_exact_legacy_cli_keeps_api_names_and_uses_portable_output(monkeyp
     )
     assert options == [{"base_url": "http://localhost:11434/v1", "api_key": "ollama"}]
     assert index_paths == [Path("index/qwen3-embedding_4b")]
+    assert evaluator.await_args is not None
     args = evaluator.await_args.args
     assert args[1] == Path("eval/results/plain-python/qwen3-embedding_4b/gemma4_12b-q8-8k")
     assert isinstance(args[3], OpenAIAnswerGenerator)

@@ -464,6 +464,7 @@ def test_multiple_mismatches_are_reported_together(tmp_path: Path) -> None:
 def test_candidate_threshold_is_an_allowed_note(tmp_path: Path) -> None:
     reference = _run(tmp_path / "reference", SOURCE)
     candidate = _run(tmp_path / "candidate", SOURCE)
+    assert candidate.summary.haystack is not None
     haystack = candidate.summary.haystack.model_copy(update={"min_best_score": 0.25})
     candidate = candidate.model_copy(
         update={"summary": candidate.summary.model_copy(update={"haystack": haystack})}

@@ -1,7 +1,6 @@
 from collections.abc import Sequence
 from typing import Literal
 
-import rich_struct.log
 from pydantic import BaseModel, ConfigDict
 
 from mini_rag.errors import ComparisonMismatchError, MismatchDetail
@@ -12,8 +11,6 @@ from mini_rag.models import (
     HaystackEvaluationDetails,
     Question,
 )
-
-logger = rich_struct.log.get_logger()
 
 NOT_RECORDED = "not recorded"
 
@@ -86,9 +83,7 @@ def check_comparable(
         mismatches.append(MismatchDetail("candidate.summary.haystack", "present", None))
 
     if mismatches:
-        error = ComparisonMismatchError(mismatches)
-        logger.error("{} and {}: {}", reference.output_dir, candidate.output_dir, error)
-        raise error
+        raise ComparisonMismatchError(mismatches)
 
     assert haystack is not None
     return _notes(haystack)

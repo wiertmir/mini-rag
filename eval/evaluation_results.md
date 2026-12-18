@@ -32,7 +32,7 @@ Execution errors remain in the denominator of 28.
 | qwen3-embedding:8b | [gemma4:12b-q8-8k](results/qwen3-embedding_8b/gemma4_12b-q8-8k/baseline.jsonl) | 25/28 | 1 | 0 | 34.04 | 31.89 | 72.30 |
 | qwen3-embedding:8b | [gemma4:31b](results/qwen3-embedding_8b/gemma4_31b/baseline.jsonl) | 22/28 | 2 | 0 | 90.93 | 89.09 | 158.87 |
 | qwen3-embedding:8b | [qwen3.6:35b](results/qwen3-embedding_8b/qwen3.6_35b/baseline.jsonl) | 23/28 | 2 | 1 | 64.61 | 58.67 | 118.42 |
-| text-embedding-3-small | [gpt-5.4-mini](results/text-embedding-3-small/gpt-5.4-mini/baseline.jsonl) | 25/28 | 0 | 0 | 2.66 | 2.55 | 4.19 |
+| text-embedding-3-small | [gpt-5.4-mini](results/plain-python/text-embedding-3-small/gpt-5.4-mini/baseline.jsonl) | 25/28 | 0 | 0 | 2.66 | 2.55 | 4.19 |
 
 All models correctly refused Q29 and Q30 without citations.
 There were no `invalid_citation` errors. One execution error occurred:

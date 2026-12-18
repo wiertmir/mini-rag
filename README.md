@@ -518,7 +518,7 @@ input/prompt fingerprints, counts, and latency statistics.
 python eval/run_baseline.py --questions data/questions.jsonl \
   --index-dir index/text-embedding-3-small \
   --model gpt-5.4-mini \
-  --output-dir eval/results/text-embedding-3-small/gpt-5.4-mini/runs/first-run
+  --output-dir eval/results/plain-python/text-embedding-3-small/gpt-5.4-mini/runs/first-run
 ```
 
 This is a paid live run with the default OpenAI client: 30 answer attempts plus
@@ -526,7 +526,7 @@ query embeddings; do not rerun it merely to inspect the committed results.
 Use a **new output directory** for each experiment; `runs/first-run` above
 must not already contain either baseline file. Both artifacts are created in
 that directory. The committed reference remains at
-`eval/results/text-embedding-3-small/gpt-5.4-mini/baseline.jsonl` and
+`eval/results/plain-python/text-embedding-3-small/gpt-5.4-mini/baseline.jsonl` and
 `baseline_summary.json`; do not overwrite it to check installation.
 The CLI uses `--output-dir`, not `--output`.
 
@@ -806,7 +806,7 @@ The implicit boolean flag also follows normal configuration precedence via
 ### Portable paths (Linux and Windows)
 
 Filesystem names replace `:` with `_`, for example `index/qwen3-embedding_4b`
-and `eval/results/qwen3-embedding_4b/gemma4_12b-q8-8k`. Model identifiers sent
+and `eval/results/plain-python/qwen3-embedding_4b/gemma4_12b-q8-8k`. Model identifiers sent
 to Ollama stay unchanged (`qwen3-embedding:4b`, `gemma4:12b-q8-8k`).
 Python entry points normalize path components, including explicit output paths;
 other Windows-invalid characters and reserved device names are handled too.
@@ -820,7 +820,9 @@ To save a new local measurement without overwriting the committed baseline:
 python eval/run_baseline.py --questions data/questions.jsonl --index-dir=index/qwen3-embedding:4b --local-ollama --model=gemma4:12b-q8-8k --output-dir=eval/results/local-new-run
 ```
 
-Without `--output-dir`, the default portable model directory is used. If results
+Without `--output-dir`, new answer runs use
+`eval/results/plain-python/<embedding_model>/<llm_model>/`.
+Historical Qwen runs remain under `eval/results/qwen3-embedding_*/`. If results
 already exist there, the command refuses to overwrite them unless given `--force`.
 
 ## Learning workflow and week-1 archive

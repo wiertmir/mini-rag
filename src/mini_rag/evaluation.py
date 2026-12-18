@@ -102,6 +102,14 @@ async def baseline_evaluation_loop(
     )
 
 
+def verify_questions_are_unique(questions: Iterable[Question], source: Path) -> None:
+    seen_ids: set[str] = set()
+    for question in questions:
+        if question.id in seen_ids:
+            raise ValueError(f"{source}: question id '{question.id}' is not unique")
+        seen_ids.add(question.id)
+
+
 async def evaluate_answers_async(
     questions_path: Path,
     output_dir: Path,
@@ -112,7 +120,9 @@ async def evaluate_answers_async(
     haystack: HaystackEvaluationDetails | None = None,
 ) -> None:
     logger.info("Loading questions from {}", questions_path)
-    questions = load_questions_async(questions_path)
+    # Load and validate every question before any answer call or output change.
+    questions = [question async for question in load_questions_async(questions_path)]
+    verify_questions_are_unique(questions, questions_path)
 
     output_dir = portable_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -137,7 +147,7 @@ async def evaluate_answers_async(
         answerable_count = 0
         answerable_hit_count = 0
         latencies: list[float] = []
-        async for question in questions:
+        for question in questions:
             record_count += 1
             start_time = time.perf_counter()
             record: AnswerEvaluationRecord | None = None

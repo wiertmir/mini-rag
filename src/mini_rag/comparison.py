@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from mini_rag.errors import ComparisonMismatchError, MismatchDetail
+from mini_rag.errors import ComparisonMismatchError, RunMismatchDetail
 from mini_rag.evaluation_artifacts import EvaluationRun
 from mini_rag.models import (
     AnswerEvaluationIngestParameters,
@@ -52,35 +52,53 @@ def check_comparable(
     Raises one ``ComparisonMismatchError`` that lists every mismatch. Otherwise
     returns the notes about deliberate or unverifiable differences.
     """
-    mismatches: list[MismatchDetail] = []
+    mismatches: list[RunMismatchDetail] = []
 
     expected_answerable = sum(question.answerable for question in questions)
-    for role, run in (("reference", reference), ("candidate", candidate)):
-        mismatches.extend(_question_mismatches(role, run.records, questions))
-        if run.summary.counts.answerable != expected_answerable:
+
+    for run_name, run_results in (("reference", reference), ("candidate", candidate)):
+        mismatches.extend(_question_mismatches(run_name, run_results.records, questions))
+
+        if run_results.summary.counts.answerable != expected_answerable:
             mismatches.append(
-                MismatchDetail(
-                    f"{role}.summary.counts.answerable",
+                RunMismatchDetail(
+                    run_name,
+                    "answerable count in the summary differs from the question dataset",
                     expected_answerable,
-                    run.summary.counts.answerable,
+                    run_results.summary.counts.answerable,
                 )
             )
-        if run.summary.configuration.dataset_sha256 != dataset_sha256:
+        if run_results.summary.configuration.dataset_sha256 != dataset_sha256:
             mismatches.append(
-                MismatchDetail(
-                    f"{role}.summary.configuration.dataset_sha256",
+                RunMismatchDetail(
+                    run_name,
+                    "dataset SHA256 in the summary differs from the input file",
                     dataset_sha256,
-                    run.summary.configuration.dataset_sha256,
+                    run_results.summary.configuration.dataset_sha256,
                 )
             )
 
     mismatches.extend(_configuration_mismatches(reference, candidate))
 
     if reference.summary.haystack is not None:
-        mismatches.append(MismatchDetail("reference.summary.haystack", None, "present"))
+        mismatches.append(
+            RunMismatchDetail(
+                "reference",
+                "unexpected haystack section in the plain Python summary",
+                None,
+                "present",
+            )
+        )
     haystack = candidate.summary.haystack
     if haystack is None:
-        mismatches.append(MismatchDetail("candidate.summary.haystack", "present", None))
+        mismatches.append(
+            RunMismatchDetail(
+                "candidate",
+                "missing haystack section in the candidate summary",
+                "present",
+                None,
+            )
+        )
 
     if mismatches:
         raise ComparisonMismatchError(mismatches)
@@ -90,25 +108,25 @@ def check_comparable(
 
 
 def _question_mismatches(
-    role: str, records: Sequence[AnswerEvaluationRecord], questions: Sequence[Question]
-) -> list[MismatchDetail]:
-    mismatches: list[MismatchDetail] = []
+    run: str, records: Sequence[AnswerEvaluationRecord], questions: Sequence[Question]
+) -> list[RunMismatchDetail]:
+    mismatches: list[RunMismatchDetail] = []
     questions_by_id = {question.id: question for question in questions}
     records_by_id = {record.id: record for record in records}
 
     for question in questions:
         if question.id not in records_by_id:
-            mismatches.append(MismatchDetail(f"{role}.missing", question.id, None))
+            mismatches.append(RunMismatchDetail(run, "missing id", question.id, None))
     for record in records:
         if record.id not in questions_by_id:
-            mismatches.append(MismatchDetail(f"{role}.extra", None, record.id))
+            mismatches.append(RunMismatchDetail(run, "extra id", None, record.id))
 
     # Compare only IDs present on both sides, so a gap does not shift the order.
     expected_order = [question.id for question in questions if question.id in records_by_id]
     actual_order = [record.id for record in records if record.id in questions_by_id]
     for expected_id, actual_id in zip(expected_order, actual_order, strict=False):
         if expected_id != actual_id:
-            mismatches.append(MismatchDetail(f"{role}.order", expected_id, actual_id))
+            mismatches.append(RunMismatchDetail(run, "order mismatch", expected_id, actual_id))
             break
 
     for question in questions:
@@ -120,8 +138,11 @@ def _question_mismatches(
             actual_value = getattr(shared_record, field)
             if expected_value != actual_value:
                 mismatches.append(
-                    MismatchDetail(
-                        f"{role}.records[id={question.id}].{field}", expected_value, actual_value
+                    RunMismatchDetail(
+                        run,
+                        f"question {question.id!r}: '{field}' differs from the dataset",
+                        expected_value,
+                        actual_value,
                     )
                 )
 
@@ -130,8 +151,8 @@ def _question_mismatches(
 
 def _configuration_mismatches(
     reference: EvaluationRun, candidate: EvaluationRun
-) -> list[MismatchDetail]:
-    mismatches: list[MismatchDetail] = []
+) -> list[RunMismatchDetail]:
+    mismatches: list[RunMismatchDetail] = []
     reference_configuration = reference.summary.configuration
     candidate_configuration = candidate.summary.configuration
 
@@ -143,7 +164,12 @@ def _configuration_mismatches(
         if isinstance(expected_value, AnswerEvaluationIngestParameters):
             expected_value, actual_value = _differing_values(expected_value, actual_value)
         mismatches.append(
-            MismatchDetail(f"candidate.summary.configuration.{field}", expected_value, actual_value)
+            RunMismatchDetail(
+                "candidate",
+                f"configuration field '{field}' differs from the reference",
+                expected_value,
+                actual_value,
+            )
         )
 
     return mismatches

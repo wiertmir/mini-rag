@@ -91,13 +91,14 @@ class InputContentError(ValueError):
 
 
 @dataclass(frozen=True)
-class MismatchDetail:
+class RunMismatchDetail:
     """One reason why two evaluation runs must not be compared.
 
     ``None`` means there is no value, for example no matching record.
     """
 
-    field: str
+    run: str
+    issue: str
     expected_value: Any
     actual_value: Any
 
@@ -108,12 +109,12 @@ class ComparisonMismatchError(ValueError):
     The message lists every mismatch, one per line, with the field and both values.
     """
 
-    def __init__(self, details: list[MismatchDetail]):
+    def __init__(self, details: list[RunMismatchDetail]):
         self._details = details
         super().__init__(
             "Evaluation runs are not comparable:\n"
             + "\n".join(
-                f"{d.field}: expected {d.expected_value!r}, got {d.actual_value!r}"
+                f"[{d.run}] {d.issue} -> expected: {d.expected_value!r}, got: {d.actual_value!r}"
                 for d in self._details
             )
         )

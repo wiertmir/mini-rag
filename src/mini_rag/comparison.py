@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -224,3 +225,227 @@ def _notes(haystack: HaystackEvaluationDetails) -> list[ComparisonNote]:
         )
     )
     return notes
+
+
+@dataclass(frozen=True)
+class RateMetricResult:
+    population: str
+    numerator: int
+    denominator: int
+
+    @property
+    def value(self) -> float | None:
+        if self.denominator == 0:
+            return None
+
+        return float(self.numerator) / float(self.denominator)
+
+
+@dataclass(frozen=True)
+class PercentileMetricResult:
+    population: str
+    sample_size: int
+    percentile: int
+    value: float | None
+
+
+type MetricResult = RateMetricResult | PercentileMetricResult
+
+
+@dataclass(frozen=True)
+class MetricComparison:
+    name: str
+    reference: MetricResult
+    candidate: MetricResult
+    absolute_difference: float | None
+    question_ids_with_different_outcomes: list[str]
+
+
+@dataclass(frozen=True)
+class ComparisonData:
+    metrics: list[MetricComparison]
+    percentile_method: str
+    reference_error_latencies: dict[str, float]
+    candidate_error_latencies: dict[str, float]
+
+
+def abs_diff(x: float | None, y: float | None) -> float | None:
+    if x is None or y is None:
+        return None
+
+    return abs(x - y)
+
+
+def validate_retrieved_chunk_ids(
+    reference: EvaluationRun, candidate: EvaluationRun, document_by_chunk: Mapping[str, str]
+) -> None:
+
+    def validate(run_name: str, records: Sequence[AnswerEvaluationRecord]) -> None:
+        for r in records:
+            if r.retrieved_chunk_ids is not None:
+                for chunk_id in r.retrieved_chunk_ids:
+                    if chunk_id not in document_by_chunk:
+                        raise ValueError(f"[{run_name}] {r.id}: Unknown chunk ID '{chunk_id}'")
+
+    validate("reference", reference.records)
+    validate("candidate", candidate.records)
+
+
+def _linear_percentile(samples: Sequence[float], percentile: int) -> float | None:
+    if not samples:
+        return None
+
+    ordered = sorted(samples)
+    if len(ordered) == 1:
+        return ordered[0]
+
+    position = (len(ordered) - 1) * (percentile / 100)
+    lower_index = int(position)
+    upper_index = min(lower_index + 1, len(ordered) - 1)
+    fraction = position - lower_index
+    return ordered[lower_index] + (ordered[upper_index] - ordered[lower_index]) * fraction
+
+
+def compute_metrics(
+    reference: EvaluationRun,
+    candidate: EvaluationRun,
+    questions: Sequence[Question],
+    document_by_chunk: Mapping[str, str],
+) -> ComparisonData:
+
+    def get_metric_comparison(
+        name: str,
+        population: str,
+        space: list[tuple[Question, AnswerEvaluationRecord, AnswerEvaluationRecord]],
+        outcome: Callable[[Question, AnswerEvaluationRecord], bool | None],
+    ) -> MetricComparison:
+        reference_count = candidate_count = 0
+        reference_total = candidate_total = 0
+        diff_outcomes: list[str] = []
+        for q, ref_ans, can_ans in space:
+            ref_outcome = outcome(q, ref_ans)
+            can_outcome = outcome(q, can_ans)
+            reference_total += ref_outcome is not None
+            candidate_total += can_outcome is not None
+            reference_count += ref_outcome is True
+            candidate_count += can_outcome is True
+            if ref_outcome != can_outcome:
+                diff_outcomes.append(q.id)
+
+        ref_metric = RateMetricResult(population, reference_count, reference_total)
+        can_metric = RateMetricResult(population, candidate_count, candidate_total)
+
+        return MetricComparison(
+            name,
+            ref_metric,
+            can_metric,
+            abs_diff(ref_metric.value, can_metric.value),
+            diff_outcomes,
+        )
+
+    ref_records = [next(r for r in reference.records if r.id == q.id) for q in questions]
+    can_records = [next(c for c in candidate.records if c.id == q.id) for q in questions]
+
+    all_space = [(q, r, c) for q, r, c in zip(questions, ref_records, can_records)]
+
+    answerable_space = [(q, r, c) for q, r, c in all_space if q.answerable]
+    unanswerable_space = [(q, r, c) for q, r, c in all_space if not q.answerable]
+
+    retrieval_coverage_metric_comp = get_metric_comparison(
+        "retrieval_coverage",
+        "answerable",
+        answerable_space,
+        lambda _q, record: record.retrieved_chunk_ids is not None,
+    )
+
+    def expected_document_hit(question: Question, record: AnswerEvaluationRecord) -> bool | None:
+        retrieved = record.retrieved_chunk_ids
+        if retrieved is None:
+            return None
+        return any(
+            document_by_chunk[chunk_id] in question.expected_documents for chunk_id in retrieved[:5]
+        )
+
+    expected_document_hit_at_5_comp = get_metric_comparison(
+        "expected_document_hit_at_5",
+        "observed_retrieval",
+        answerable_space,
+        expected_document_hit,
+    )
+
+    citation_hit_comp = get_metric_comparison(
+        "citation_hit",
+        "answerable",
+        answerable_space,
+        lambda _, a: a.error is None and a.cites_expected_document is True,
+    )
+
+    execution_error_comp = get_metric_comparison(
+        "execution_error", "all", all_space, lambda _, a: a.error is not None
+    )
+
+    invalid_citation_comp = get_metric_comparison(
+        "invalid_citation", "all", all_space, lambda _, a: a.error == "invalid_citation"
+    )
+
+    false_refusal_comp = get_metric_comparison(
+        "false_refusal",
+        "answerable",
+        answerable_space,
+        lambda _, a: a.error is None and a.insufficient_evidence is True,
+    )
+
+    unanswerable_refusal_comp = get_metric_comparison(
+        "unanswerable_refusal",
+        "unanswerable",
+        unanswerable_space,
+        lambda _, a: a.error is None and a.insufficient_evidence is True,
+    )
+
+    def get_latency_comparison(percentile: int) -> MetricComparison:
+        reference_samples = [
+            record.latency_s for record in reference.records if record.error is None
+        ]
+        candidate_samples = [
+            record.latency_s for record in candidate.records if record.error is None
+        ]
+        reference_value = _linear_percentile(reference_samples, percentile)
+        candidate_value = _linear_percentile(candidate_samples, percentile)
+        reference_metric = PercentileMetricResult(
+            population="successful",
+            sample_size=len(reference_samples),
+            percentile=percentile,
+            value=reference_value,
+        )
+        candidate_metric = PercentileMetricResult(
+            population="successful",
+            sample_size=len(candidate_samples),
+            percentile=percentile,
+            value=candidate_value,
+        )
+        return MetricComparison(
+            name=f"latency_p{percentile}_s",
+            reference=reference_metric,
+            candidate=candidate_metric,
+            absolute_difference=abs_diff(reference_value, candidate_value),
+            question_ids_with_different_outcomes=[],
+        )
+
+    metric_comparisons: list[MetricComparison] = [
+        retrieval_coverage_metric_comp,
+        expected_document_hit_at_5_comp,
+        citation_hit_comp,
+        execution_error_comp,
+        invalid_citation_comp,
+        false_refusal_comp,
+        unanswerable_refusal_comp,
+        get_latency_comparison(50),
+        get_latency_comparison(95),
+    ]
+
+    return ComparisonData(
+        metric_comparisons,
+        "linear",
+        {r.id: r.latency_s for r in reference.records if r.error is not None},
+        {r.id: r.latency_s for r in candidate.records if r.error is not None},
+    )

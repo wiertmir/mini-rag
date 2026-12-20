@@ -3,13 +3,21 @@ from pathlib import Path
 
 import pytest
 
-from mini_rag.comparison import check_comparable
+from mini_rag.comparison import (
+    ComparisonData,
+    PercentileMetricResult,
+    RateMetricResult,
+    check_comparable,
+    compute_metrics,
+    validate_retrieved_chunk_ids,
+)
 from mini_rag.errors import ComparisonMismatchError
 from mini_rag.evaluation_artifacts import EvaluationRun
 from mini_rag.hashing import calculate_file_sha
 from mini_rag.models import (
     AnswerEvaluationRecord,
     AnswerEvaluationSummary,
+    Chunk,
     Question,
     QuestionType,
 )
@@ -565,3 +573,491 @@ def test_expected_document_order_is_compared_as_a_complete_field(tmp_path: Path)
     _assert_issue(message, "candidate", "Q01", "expected_documents")
     assert "['A', 'B']" in message
     assert "['B', 'A']" in message
+
+
+def _metric_question(
+    qid: str, *, answerable: bool = True, expected_documents: list[str] | None = None
+) -> Question:
+    expected = (
+        expected_documents
+        if expected_documents is not None
+        else ([f"DOC_{qid}"] if answerable else ["NONE"])
+    )
+    return Question.model_validate(
+        {
+            "id": qid,
+            "question": f"What is {qid}?",
+            "reference_answer": f"Answer for {qid}",
+            "type": "simple" if answerable else "unanswerable",
+            "answerable": answerable,
+            "expected_documents": expected,
+            "review_status": "draft_not_page_verified",
+        }
+    )
+
+
+def _metric_chunk_id(label: str) -> str:
+    """Return a chunk ID taken from a minimally valid Chunk model."""
+    return Chunk.model_validate(
+        {
+            "chunk_id": f"test_{label}_p001_c001",
+            "document_id": "TEST_DOCUMENT",
+            "title": "Test document",
+            "collection": "test",
+            "source_path": "test.pdf",
+            "source_url": "https://example.test/document",
+            "page": 1,
+            "page_end": 1,
+            "text": "Test chunk text",
+            "token_count": 3,
+        }
+    ).chunk_id
+
+
+def _metric_record(question: Question, **updates: object) -> AnswerEvaluationRecord:
+    record: dict[str, object] = {
+        **question.model_dump(exclude={"answerable", "review_status"}),
+        "answer": "An answer" if question.answerable else None,
+        "citations": None,
+        "insufficient_evidence": not question.answerable,
+        "retrieved_chunk_ids": None,
+        "cites_expected_document": None,
+        "latency_s": 1.0,
+        "error": None,
+    }
+    record.update(updates)
+    return AnswerEvaluationRecord.model_validate(record)
+
+
+def _metric_run(
+    tmp_path: Path,
+    role: str,
+    questions: list[Question],
+    record_updates: dict[str, dict[str, object]],
+) -> EvaluationRun:
+    """Make an in-memory run with summary counts consistent with its records."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    run = _run(tmp_path / role, " ".join(question.id for question in questions))
+    records = [
+        _metric_record(question, **record_updates.get(question.id, {})) for question in questions
+    ]
+    counts = run.summary.counts.model_copy(
+        update={
+            "records": len(records),
+            "errors": sum(record.error is not None for record in records),
+            "refusals": sum(record.insufficient_evidence is True for record in records),
+            "invalid_citation": sum(record.error == "invalid_citation" for record in records),
+            "answerable": sum(question.answerable for question in questions),
+            "answerable_citation_hits": sum(
+                record.cites_expected_document is True for record in records
+            ),
+        }
+    )
+    latencies = [record.latency_s for record in records]
+    latency_summary = run.summary.latency_s.model_copy(
+        update={
+            "mean": sum(latencies) / len(latencies) if latencies else 0.0,
+            "max": max(latencies, default=0.0),
+        }
+    )
+    summary = run.summary.model_copy(update={"counts": counts, "latency_s": latency_summary})
+    return run.model_copy(update={"records": records, "summary": summary})
+
+
+def _metric_pair(
+    tmp_path: Path,
+    questions: list[Question],
+    reference_updates: dict[str, dict[str, object]],
+    candidate_updates: dict[str, dict[str, object]] | None = None,
+) -> tuple[EvaluationRun, EvaluationRun]:
+    return (
+        _metric_run(tmp_path, "reference", questions, reference_updates),
+        _metric_run(
+            tmp_path,
+            "candidate",
+            questions,
+            candidate_updates if candidate_updates is not None else reference_updates,
+        ),
+    )
+
+
+def test_validate_retrieved_chunk_ids_accepts_known_empty_and_missing_ids(
+    tmp_path: Path,
+) -> None:
+    questions = [_metric_question(qid) for qid in ("Q01", "Q02", "Q03")]
+    updates = {
+        "Q01": {"retrieved_chunk_ids": None},
+        "Q02": {"retrieved_chunk_ids": []},
+        "Q03": {"retrieved_chunk_ids": [_metric_chunk_id("known")]},
+    }
+    reference, candidate = _metric_pair(tmp_path, questions, updates)
+
+    assert (
+        validate_retrieved_chunk_ids(reference, candidate, {_metric_chunk_id("known"): "DOC_Q03"})
+        is None
+    )
+
+
+@pytest.mark.parametrize("role", ["reference", "candidate"])
+@pytest.mark.parametrize(
+    ("qid", "answerable", "retrieved", "error", "insufficient_evidence"),
+    [
+        (
+            "Q01",
+            True,
+            [
+                _metric_chunk_id("known_1"),
+                _metric_chunk_id("known_2"),
+                _metric_chunk_id("known_3"),
+                _metric_chunk_id("known_4"),
+                _metric_chunk_id("known_5"),
+                _metric_chunk_id("unknown_rank_six"),
+            ],
+            "TimeoutError",
+            True,
+        ),
+        ("Q06", False, [_metric_chunk_id("unknown_unanswerable")], None, True),
+    ],
+)
+def test_validate_retrieved_chunk_ids_rejects_unknown_ids_with_context(
+    tmp_path: Path,
+    role: str,
+    qid: str,
+    answerable: bool,
+    retrieved: list[str],
+    error: str | None,
+    insufficient_evidence: bool,
+) -> None:
+    question = _metric_question(qid, answerable=answerable)
+    updates = {
+        qid: {
+            "retrieved_chunk_ids": retrieved,
+            "error": error,
+            "insufficient_evidence": insufficient_evidence,
+        }
+    }
+    reference_updates = updates if role == "reference" else {}
+    candidate_updates = updates if role == "candidate" else {}
+    reference, candidate = _metric_pair(tmp_path, [question], reference_updates, candidate_updates)
+    known_chunks = {chunk_id: "DOC_KNOWN" for chunk_id in retrieved[:-1]}
+    unknown_chunk = retrieved[-1]
+
+    with pytest.raises(ValueError) as error_info:
+        validate_retrieved_chunk_ids(reference, candidate, known_chunks)
+
+    message = str(error_info.value)
+    assert f"[{role}]" in message
+    assert qid in message
+    assert unknown_chunk in message
+
+
+def test_compute_metrics_matches_six_attempt_contract_example(tmp_path: Path) -> None:
+    questions = [
+        _metric_question("Q01", expected_documents=["OTHER_DOC", "DOC_A_01"]),
+        _metric_question("Q02"),
+        _metric_question("Q03"),
+        _metric_question("Q04"),
+        _metric_question("Q05", answerable=False),
+        _metric_question("Q06", answerable=False),
+    ]
+    updates = {
+        "Q01": {
+            "retrieved_chunk_ids": [
+                _metric_chunk_id("noise_1"),
+                _metric_chunk_id("noise_2"),
+                _metric_chunk_id("noise_3"),
+                _metric_chunk_id("expected_1"),
+            ],
+            "cites_expected_document": True,
+            "insufficient_evidence": False,
+            "latency_s": 1.0,
+        },
+        "Q02": {
+            "retrieved_chunk_ids": [],
+            "insufficient_evidence": True,
+            "latency_s": 2.0,
+        },
+        "Q03": {
+            "error": "TimeoutError",
+            "insufficient_evidence": True,
+            "latency_s": 30.0,
+        },
+        "Q04": {
+            "retrieved_chunk_ids": [_metric_chunk_id("expected_4")],
+            "error": "invalid_citation",
+            "latency_s": 6.0,
+        },
+        "Q05": {"insufficient_evidence": True, "latency_s": 3.0},
+        "Q06": {
+            "retrieved_chunk_ids": [_metric_chunk_id("unrelated_6")],
+            "answer": "An unsupported answer",
+            "insufficient_evidence": False,
+            "latency_s": 5.0,
+        },
+    }
+    reference, candidate = _metric_pair(tmp_path, questions, updates)
+    document_by_chunk = {
+        _metric_chunk_id("noise_1"): "NOISE",
+        _metric_chunk_id("noise_2"): "NOISE",
+        _metric_chunk_id("noise_3"): "NOISE",
+        _metric_chunk_id("expected_1"): "DOC_A_01",
+        _metric_chunk_id("expected_4"): "DOC_Q04",
+        _metric_chunk_id("unrelated_6"): "UNRELATED",
+    }
+
+    result = compute_metrics(reference, candidate, questions, document_by_chunk)
+
+    assert isinstance(result, ComparisonData)
+    assert [metric.name for metric in result.metrics] == [
+        "retrieval_coverage",
+        "expected_document_hit_at_5",
+        "citation_hit",
+        "execution_error",
+        "invalid_citation",
+        "false_refusal",
+        "unanswerable_refusal",
+        "latency_p50_s",
+        "latency_p95_s",
+    ]
+    expected_rates = [
+        ("answerable", 3, 4, 0.75),
+        ("observed_retrieval", 2, 3, 2 / 3),
+        ("answerable", 1, 4, 0.25),
+        ("all", 2, 6, 1 / 3),
+        ("all", 1, 6, 1 / 6),
+        ("answerable", 1, 4, 0.25),
+        ("unanswerable", 1, 2, 0.5),
+    ]
+    for metric, (population, numerator, denominator, value) in zip(
+        result.metrics[:7], expected_rates
+    ):
+        for side in (metric.reference, metric.candidate):
+            assert isinstance(side, RateMetricResult)
+            assert (side.population, side.numerator, side.denominator) == (
+                population,
+                numerator,
+                denominator,
+            )
+            assert side.value == pytest.approx(value)
+    expected_percentiles = [(50, 4, 2.5), (95, 4, 4.7)]
+    for metric, (percentile, sample_size, value) in zip(result.metrics[7:], expected_percentiles):
+        for side in (metric.reference, metric.candidate):
+            assert isinstance(side, PercentileMetricResult)
+            assert (side.population, side.sample_size, side.percentile) == (
+                "successful",
+                sample_size,
+                percentile,
+            )
+            assert side.value == pytest.approx(value)
+    assert all(metric.absolute_difference == 0.0 for metric in result.metrics)
+    assert all(not metric.question_ids_with_different_outcomes for metric in result.metrics)
+    assert result.percentile_method == "linear"
+    assert result.reference_error_latencies == {"Q03": 30.0, "Q04": 6.0}
+    assert result.candidate_error_latencies == {"Q03": 30.0, "Q04": 6.0}
+
+
+def test_compute_metrics_uses_rank_five_cutoff_and_multiple_expected_documents(
+    tmp_path: Path,
+) -> None:
+    questions = [
+        _metric_question("Q01", expected_documents=["DOC_ONE", "DOC_TWO"]),
+        _metric_question("Q02"),
+        _metric_question("Q03"),
+    ]
+    updates = {
+        "Q01": {
+            "retrieved_chunk_ids": [
+                _metric_chunk_id("x1"),
+                _metric_chunk_id("x2"),
+                _metric_chunk_id("x3"),
+                _metric_chunk_id("hit_rank_four"),
+            ]
+        },
+        "Q02": {
+            "retrieved_chunk_ids": [
+                _metric_chunk_id("y1"),
+                _metric_chunk_id("y2"),
+                _metric_chunk_id("y3"),
+                _metric_chunk_id("y4"),
+                _metric_chunk_id("hit_rank_five"),
+            ]
+        },
+        "Q03": {
+            "retrieved_chunk_ids": [
+                _metric_chunk_id("z1"),
+                _metric_chunk_id("z2"),
+                _metric_chunk_id("z3"),
+                _metric_chunk_id("z4"),
+                _metric_chunk_id("z5"),
+                _metric_chunk_id("hit_rank_six"),
+            ]
+        },
+    }
+    reference, candidate = _metric_pair(tmp_path, questions, updates)
+    document_by_chunk = {
+        **{_metric_chunk_id(f"x{i}"): "NOISE" for i in range(1, 4)},
+        _metric_chunk_id("hit_rank_four"): "DOC_TWO",
+        **{_metric_chunk_id(f"y{i}"): "NOISE" for i in range(1, 5)},
+        _metric_chunk_id("hit_rank_five"): "DOC_Q02",
+        **{_metric_chunk_id(f"z{i}"): "NOISE" for i in range(1, 6)},
+        _metric_chunk_id("hit_rank_six"): "DOC_Q03",
+    }
+
+    result = compute_metrics(reference, candidate, questions, document_by_chunk)
+
+    hit_at_five = result.metrics[1].reference
+    assert isinstance(hit_at_five, RateMetricResult)
+    assert (hit_at_five.numerator, hit_at_five.denominator, hit_at_five.value) == (
+        2,
+        3,
+        2 / 3,
+    )
+
+
+def test_compute_metrics_tracks_equal_rates_with_different_question_outcomes(
+    tmp_path: Path,
+) -> None:
+    questions = [_metric_question(qid) for qid in ("Q01", "Q02", "Q03")]
+    reference_updates = {
+        "Q01": {"retrieved_chunk_ids": []},
+        "Q02": {"retrieved_chunk_ids": None},
+        "Q03": {"retrieved_chunk_ids": [_metric_chunk_id("chunk_3")]},
+    }
+    candidate_updates = {
+        "Q01": {"retrieved_chunk_ids": None},
+        "Q02": {"retrieved_chunk_ids": [_metric_chunk_id("chunk_2")]},
+        "Q03": {"retrieved_chunk_ids": [_metric_chunk_id("chunk_3")]},
+    }
+    reference, candidate = _metric_pair(tmp_path, questions, reference_updates, candidate_updates)
+
+    result = compute_metrics(
+        reference,
+        candidate,
+        questions,
+        {
+            _metric_chunk_id("chunk_2"): "DOC_Q02",
+            _metric_chunk_id("chunk_3"): "DOC_Q03",
+        },
+    )
+
+    coverage = result.metrics[0]
+    assert isinstance(coverage.reference, RateMetricResult)
+    assert isinstance(coverage.candidate, RateMetricResult)
+    assert coverage.reference.value == coverage.candidate.value == 2 / 3
+    assert coverage.absolute_difference == 0.0
+    assert coverage.question_ids_with_different_outcomes == ["Q01", "Q02"]
+
+
+def test_compute_metrics_hit_rate_includes_new_observation_in_denominator(
+    tmp_path: Path,
+) -> None:
+    questions = [_metric_question("Q01"), _metric_question("Q02")]
+    reference_updates = {
+        "Q01": {"retrieved_chunk_ids": [_metric_chunk_id("hit_1")]},
+        "Q02": {"retrieved_chunk_ids": None},
+    }
+    candidate_updates = {
+        "Q01": {"retrieved_chunk_ids": [_metric_chunk_id("hit_1")]},
+        "Q02": {"retrieved_chunk_ids": []},
+    }
+    reference, candidate = _metric_pair(tmp_path, questions, reference_updates, candidate_updates)
+
+    result = compute_metrics(
+        reference, candidate, questions, {_metric_chunk_id("hit_1"): "DOC_Q01"}
+    )
+
+    hit_at_five = result.metrics[1]
+    assert isinstance(hit_at_five.reference, RateMetricResult)
+    assert isinstance(hit_at_five.candidate, RateMetricResult)
+    assert (hit_at_five.reference.numerator, hit_at_five.reference.denominator) == (1, 1)
+    assert (hit_at_five.candidate.numerator, hit_at_five.candidate.denominator) == (1, 2)
+    assert hit_at_five.absolute_difference == 0.5
+    assert hit_at_five.question_ids_with_different_outcomes == ["Q02"]
+
+
+def test_compute_metrics_handles_empty_single_and_empty_string_error_populations(
+    tmp_path: Path,
+) -> None:
+    empty_reference, empty_candidate = _metric_pair(tmp_path / "empty", [], {})
+    empty_result = compute_metrics(empty_reference, empty_candidate, [], {})
+    assert all(
+        isinstance(metric.reference, RateMetricResult)
+        and metric.reference.denominator == 0
+        and metric.reference.value is None
+        for metric in empty_result.metrics[:7]
+    )
+    assert all(
+        isinstance(metric.reference, PercentileMetricResult)
+        and metric.reference.sample_size == 0
+        and metric.reference.value is None
+        for metric in empty_result.metrics[7:]
+    )
+    assert all(metric.absolute_difference is None for metric in empty_result.metrics)
+
+    question = _metric_question("Q01")
+    reference, candidate = _metric_pair(
+        tmp_path,
+        [question],
+        {"Q01": {"latency_s": 3.0, "retrieved_chunk_ids": []}},
+        {
+            "Q01": {
+                "latency_s": 7.0,
+                "error": "",
+                "insufficient_evidence": True,
+                "retrieved_chunk_ids": None,
+            }
+        },
+    )
+    result = compute_metrics(reference, candidate, [question], {})
+
+    for metric in result.metrics[7:]:
+        assert isinstance(metric.reference, PercentileMetricResult)
+        assert isinstance(metric.candidate, PercentileMetricResult)
+        assert metric.reference.sample_size == 1
+        assert metric.reference.value == 3.0
+        assert metric.candidate.sample_size == 0
+        assert metric.candidate.value is None
+        assert metric.absolute_difference is None
+    execution_error = result.metrics[3]
+    assert isinstance(execution_error.candidate, RateMetricResult)
+    assert (execution_error.candidate.numerator, execution_error.candidate.denominator) == (1, 1)
+    false_refusal = result.metrics[5]
+    assert isinstance(false_refusal.candidate, RateMetricResult)
+    assert false_refusal.candidate.numerator == 0
+    assert result.candidate_error_latencies == {"Q01": 7.0}
+
+
+def test_compute_metrics_uses_linear_percentile_interpolation(tmp_path: Path) -> None:
+    questions = [_metric_question("Q01"), _metric_question("Q02")]
+    updates = {
+        "Q01": {"latency_s": 1.0, "retrieved_chunk_ids": []},
+        "Q02": {"latency_s": 3.0, "retrieved_chunk_ids": []},
+    }
+    reference, candidate = _metric_pair(tmp_path, questions, updates)
+
+    result = compute_metrics(reference, candidate, questions, {})
+
+    assert result.metrics[7].reference.value == 2.0
+    assert result.metrics[8].reference.value == pytest.approx(2.9)
+    assert result.metrics[7].candidate.value == 2.0
+    assert result.metrics[8].candidate.value == pytest.approx(2.9)
+
+
+def test_compute_metrics_does_not_repeat_chunk_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    question = _metric_question("Q01")
+    updates = {"Q01": {"retrieved_chunk_ids": [_metric_chunk_id("known_chunk")]}}
+    reference, candidate = _metric_pair(tmp_path, [question], updates)
+
+    def reject_revalidation(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("compute_metrics must assume validated chunk IDs")
+
+    monkeypatch.setattr("mini_rag.comparison.validate_retrieved_chunk_ids", reject_revalidation)
+
+    compute_metrics(
+        reference,
+        candidate,
+        [question],
+        {_metric_chunk_id("known_chunk"): "DOC_Q01"},
+    )

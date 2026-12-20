@@ -312,7 +312,6 @@ def compute_metrics(
     questions: Sequence[Question],
     document_by_chunk: Mapping[str, str],
 ) -> ComparisonData:
-    validate_retrieved_chunk_ids(reference, candidate, document_by_chunk)
 
     def get_metric_comparison(
         name: str,

@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -633,7 +634,7 @@ def _metric_run(
     tmp_path: Path,
     role: str,
     questions: list[Question],
-    record_updates: dict[str, dict[str, object]],
+    record_updates: Mapping[str, Mapping[str, object]],
 ) -> EvaluationRun:
     """Make an in-memory run with summary counts consistent with its records."""
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -667,8 +668,8 @@ def _metric_run(
 def _metric_pair(
     tmp_path: Path,
     questions: list[Question],
-    reference_updates: dict[str, dict[str, object]],
-    candidate_updates: dict[str, dict[str, object]] | None = None,
+    reference_updates: Mapping[str, Mapping[str, object]],
+    candidate_updates: Mapping[str, Mapping[str, object]] | None = None,
 ) -> tuple[EvaluationRun, EvaluationRun]:
     return (
         _metric_run(tmp_path, "reference", questions, reference_updates),

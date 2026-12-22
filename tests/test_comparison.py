@@ -1,5 +1,12 @@
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
 from collections import Counter
 from collections.abc import Mapping
+from html import unescape
 from pathlib import Path
 
 import pytest
@@ -10,6 +17,7 @@ from mini_rag.comparison import (
     RateMetricResult,
     check_comparable,
     compute_metrics,
+    render_comparison_report,
     validate_retrieved_chunk_ids,
 )
 from mini_rag.errors import ComparisonMismatchError
@@ -1062,3 +1070,256 @@ def test_compute_metrics_does_not_repeat_chunk_validation(
         [question],
         {_metric_chunk_id("known_chunk"): "DOC_Q01"},
     )
+
+
+def _comparison_report(tmp_path: Path) -> str:
+    questions = [_metric_question(qid) for qid in ("Q03", "Q01")]
+    chunk_id = _metric_chunk_id("report")
+    reference, candidate = _metric_pair(
+        tmp_path,
+        questions,
+        {"Q03": {"retrieved_chunk_ids": []}},
+        {
+            "Q01": {
+                "retrieved_chunk_ids": [chunk_id, _metric_chunk_id("second")],
+                "citations": [
+                    {
+                        "ref": 1,
+                        "chunk_id": chunk_id,
+                        "document_id": "DOC_Q01",
+                        "page": 2,
+                        "page_end": 3,
+                    }
+                ],
+                "cites_expected_document": True,
+            }
+        },
+    )
+    metrics = compute_metrics(
+        reference,
+        candidate,
+        questions,
+        {
+            chunk_id: "DOC_Q01",
+            _metric_chunk_id("second"): "OTHER",
+        },
+    )
+    return render_comparison_report(
+        reference,
+        candidate,
+        [],
+        metrics,
+        "python eval/compare_week02.py",
+        {"plain-python": 10, "haystack": 20, "shared": 30},
+        ("Q01", "../traces/one trace.json"),
+    )
+
+
+def test_report_formats_rates_latency_differences_and_missing_values(tmp_path: Path) -> None:
+    report = _comparison_report(tmp_path)
+    assert (
+        "| citation_hit | 0.00% (answerable; 0/2) | 50.00% (answerable; 1/2) | 50.00 percentage points |"
+        in report
+    )
+    assert (
+        "| latency_p95_s | 1.00 s (successful; n=2) | 1.00 s (successful; n=2) | 0.00 s |" in report
+    )
+    assert "unavailable (unanswerable; 0/0)" in report
+    assert "Percentile method: linear." in report
+
+
+def test_report_keeps_tied_rate_evidence_in_question_order(tmp_path: Path) -> None:
+    report = _comparison_report(tmp_path)
+    assert (
+        "| retrieval_coverage | 50.00% (answerable; 1/2) | 50.00% (answerable; 1/2) | 0.00 percentage points |"
+        in report
+    )
+    section = report.split("### retrieval_coverage\n", 1)[1].split("\n### ", 1)[0]
+    assert section.index("| Q03 |") < section.index("| Q01 |")
+    assert "| Q03 | Retrieved chunks | [] | not recorded |" in unescape(section)
+    assert (
+        "| Q01 | Retrieved chunks | not recorded | 1: test_report_p001_c001, 2: test_second_p001_c001 |"
+        in section
+    )
+    assert "DOC_Q01 (pp. 2–3)" in section
+    assert (
+        "| Q01 | Supporting evidence | — | [Candidate trace](../traces/one%20trace.json) |"
+        in section
+    )
+    assert "| Q03 | Supporting evidence" not in section
+
+
+@pytest.fixture
+def comparison_cli(tmp_path: Path) -> tuple[Path, list[str]]:
+    repo = tmp_path / "repo"
+    source_repo = Path(__file__).resolve().parents[1]
+    (repo / "eval").mkdir(parents=True)
+    shutil.copyfile(source_repo / "eval/compare_week02.py", repo / "eval/compare_week02.py")
+    for relative in (
+        "src/mini_rag/ask.py",
+        "src/mini_rag/evaluation.py",
+        "src/mini_rag/retrieve.py",
+        "eval/run_baseline.py",
+        "src/mini_rag/haystack_pipeline/nested/component.py",
+        "eval/run_haystack.py",
+        "src/mini_rag/evaluation_artifacts.py",
+        "src/mini_rag/models.py",
+        "src/mini_rag/comparison.py",
+    ):
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# counted\n\npass\n", encoding="utf-8")
+
+    question = _metric_question("Q01")
+    (repo / "questions.jsonl").write_text(question.model_dump_json() + "\n", encoding="utf-8")
+    chunk = Chunk.model_validate(
+        {
+            "chunk_id": _metric_chunk_id("report"),
+            "document_id": "DOC_Q01",
+            "title": "Document",
+            "collection": "test",
+            "source_path": "test.pdf",
+            "source_url": "https://example.test/document",
+            "page": 1,
+            "page_end": 1,
+            "text": "Example",
+            "token_count": 1,
+        }
+    )
+    (repo / "chunks.jsonl").write_text(chunk.model_dump_json() + "\n", encoding="utf-8")
+    runs = _metric_pair(repo, [question], {"Q01": {"retrieved_chunk_ids": [chunk.chunk_id]}})
+    for run in runs:
+        run = _with_configuration(
+            run,
+            dataset_sha256=calculate_file_sha(repo / "questions.jsonl"),
+            chunks_sha256=calculate_file_sha(repo / "chunks.jsonl"),
+        )
+        (run.output_dir / "baseline.jsonl").write_text(
+            "".join(record.model_dump_json() + "\n" for record in run.records),
+            encoding="utf-8",
+        )
+        (run.output_dir / "baseline_summary.json").write_text(
+            run.summary.model_dump_json(),
+            encoding="utf-8",
+        )
+    args = [
+        "--baseline",
+        "reference",
+        "--candidate",
+        "candidate",
+        "--questions",
+        "questions.jsonl",
+        "--chunks",
+        "chunks.jsonl",
+        "--output",
+        "reports/report with space.md",
+    ]
+    return repo, args
+
+
+def _compare_cli(repo: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    source = Path(__file__).resolve().parents[1] / "src"
+    return subprocess.run(
+        [sys.executable, "eval/compare_week02.py", *args],
+        cwd=repo,
+        check=False,
+        env={**os.environ, "PYTHONPATH": str(source), "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize(
+    "option", ["--baseline", "--candidate", "--questions", "--chunks", "--output"]
+)
+def test_compare_cli_requires_each_path(
+    comparison_cli: tuple[Path, list[str]], option: str
+) -> None:
+    repo, args = comparison_cli
+    index = args.index(option)
+    result = _compare_cli(repo, args[:index] + args[index + 2 :])
+    assert result.returncode == 2
+    assert option in result.stderr
+    assert not (repo / "reports").exists()
+
+
+def test_compare_cli_regenerates_identical_bytes(comparison_cli: tuple[Path, list[str]]) -> None:
+    repo, args = comparison_cli
+    result = _compare_cli(repo, args)
+    assert result.returncode == 0, result.stderr
+    output = repo / args[-1]
+    content = output.read_bytes()
+    assert (
+        b"\r" not in content and not content.startswith(b"\xef\xbb\xbf") and content.endswith(b"\n")
+    )
+    report = content.decode("utf-8")
+    assert "| plain-python | 8 |\n| haystack | 4 |\n| shared | 6 |" in report
+
+    command = shlex.split(next(line for line in report.splitlines() if line.startswith("python ")))
+    assert command[:2] == ["python", "eval/compare_week02.py"]
+    assert "--force-overwrite" in command and repo.as_posix() not in report
+    result = _compare_cli(repo, command[2:])
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == content
+
+
+def test_compare_cli_refuses_existing_report_without_force(
+    comparison_cli: tuple[Path, list[str]],
+) -> None:
+    repo, args = comparison_cli
+    output = repo / args[-1]
+    output.parent.mkdir()
+    output.write_bytes(b"keep me")
+    result = _compare_cli(repo, args)
+    assert result.returncode != 0 and "already exists" in result.stderr
+    assert output.read_bytes() == b"keep me"
+
+
+@pytest.mark.parametrize(
+    ("fault", "diagnostic"),
+    [
+        ("chunks hash", "Chunks SHA-256 mismatch"),
+        ("questions hash", "dataset SHA256 in the summary differs"),
+        ("unknown chunk", "Unknown chunk ID"),
+        ("duplicate chunk", "duplicate chunk ID"),
+    ],
+)
+def test_compare_cli_preserves_report_on_invalid_inputs_with_force(
+    comparison_cli: tuple[Path, list[str]],
+    fault: str,
+    diagnostic: str,
+) -> None:
+    repo, args = comparison_cli
+    output = repo / args[-1]
+    output.parent.mkdir()
+    output.write_bytes(b"keep me")
+    chunks = repo / "chunks.jsonl"
+    original = chunks.read_text(encoding="utf-8")
+    if fault == "questions hash":
+        (repo / "questions.jsonl").write_bytes((repo / "questions.jsonl").read_bytes().rstrip())
+    else:
+        content = (
+            original + original
+            if fault == "duplicate chunk"
+            else original.replace("test_report_p001_c001", "different_p001_c001")
+        )
+        chunks.write_text(content, encoding="utf-8")
+        if fault != "chunks hash":
+            for role in ("reference", "candidate"):
+                summary_path = repo / role / "baseline_summary.json"
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                summary["configuration"]["chunks_sha256"] = calculate_file_sha(chunks)
+                summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    result = _compare_cli(repo, [*args, "--force-overwrite"])
+    assert result.returncode != 0 and diagnostic in result.stderr
+    assert output.read_bytes() == b"keep me"
+
+
+def test_compare_cli_rejects_path_outside_repository(
+    comparison_cli: tuple[Path, list[str]],
+) -> None:
+    repo, args = comparison_cli
+    result = _compare_cli(repo, [*args[:-1], "../outside.md", "--force-overwrite"])
+    assert result.returncode != 0 and "inside the repository" in result.stderr
+    assert not (repo.parent / "outside.md").exists()

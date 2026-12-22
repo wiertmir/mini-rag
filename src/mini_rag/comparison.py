@@ -1,6 +1,8 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from html import escape
 from typing import Literal
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict
 
@@ -449,3 +451,220 @@ def compute_metrics(
         {r.id: r.latency_s for r in reference.records if r.error is not None},
         {r.id: r.latency_s for r in candidate.records if r.error is not None},
     )
+
+
+def _escape_table_cell(value: str) -> str:
+    value = escape(value, quote=False).replace("\\", "&#92;").replace("|", r"\|")
+    for marker in "`*[]~":
+        value = value.replace(marker, f"&#{ord(marker)};")
+    return value.replace("\r\n", "<br />").replace("\n", "<br />").replace("\r", "<br />")
+
+
+def _cell(value: object) -> str:
+    return _escape_table_cell(NOT_RECORDED if value is None else str(value))
+
+
+def _table_row(*cells: object) -> str:
+    return "| " + " | ".join(_cell(value) for value in cells) + " |"
+
+
+def _metric_cell(result: MetricResult) -> str:
+    if isinstance(result, RateMetricResult):
+        value = "unavailable" if result.value is None else f"{result.value:.2%}"
+        size = f"{result.numerator}/{result.denominator}"
+    else:
+        value = "unavailable" if result.value is None else f"{result.value:.2f} s"
+        size = f"n={result.sample_size}"
+    return f"{value} ({result.population}; {size})"
+
+
+def _record_cells(record: AnswerEvaluationRecord) -> tuple[object, ...]:
+    retrieved = record.retrieved_chunk_ids
+    return (
+        None
+        if retrieved is None
+        else (
+            ", ".join(f"{rank}: {chunk}" for rank, chunk in enumerate(retrieved, start=1)) or "[]"
+        ),
+        None
+        if record.citations is None
+        else (
+            ", ".join(f"{c.document_id} (pp. {c.page}–{c.page_end})" for c in record.citations)
+            or "[]"
+        ),
+        record.insufficient_evidence,
+        "none" if record.error is None else record.error,
+    )
+
+
+def render_comparison_report(
+    reference: EvaluationRun,
+    candidate: EvaluationRun,
+    notes: Sequence[ComparisonNote],
+    comparison: ComparisonData,
+    reproduction_command: str,
+    source_line_counts: Mapping[str, int],
+    candidate_trace: tuple[str, str] | None = None,
+) -> str:
+    """Render saved, validated inputs without reading or writing files."""
+    report_md = f"""# Plain Python vs. Haystack
+
+This report compares saved evaluation runs, not new measurements.
+
+## Run configurations
+
+| Setting | Plain Python | Haystack |
+| --- | --- | --- |
+| Answer model | {_cell(reference.summary.configuration.answer_model)} | {_cell(candidate.summary.configuration.answer_model)} |
+| Embedding model | {_cell(reference.summary.configuration.embedding_model)} | {_cell(candidate.summary.configuration.embedding_model)} |
+| Top K | {_cell(reference.summary.configuration.top_k)} | {_cell(candidate.summary.configuration.top_k)} |
+| Concurrency | {_cell(reference.summary.configuration.concurrency)} | {_cell(candidate.summary.configuration.concurrency)} |
+| Chunks SHA-256 | {_cell(reference.summary.configuration.chunks_sha256)} | {_cell(candidate.summary.configuration.chunks_sha256)} |
+| Dataset SHA-256 | {_cell(reference.summary.configuration.dataset_sha256)} | {_cell(candidate.summary.configuration.dataset_sha256)} |
+| Prompt SHA-256 | {_cell(reference.summary.configuration.prompt_sha256)} | {_cell(candidate.summary.configuration.prompt_sha256)} |
+| Run timestamp | {_cell(reference.summary.configuration.timestamp.isoformat())} | {_cell(candidate.summary.configuration.timestamp.isoformat())} |
+| Tokenizer | {_cell(reference.summary.configuration.ingest_parameters.tokenizer)} | {_cell(candidate.summary.configuration.ingest_parameters.tokenizer)} |
+| Chunking strategy | {_cell(reference.summary.configuration.ingest_parameters.strategy)} | {_cell(candidate.summary.configuration.ingest_parameters.strategy)} |
+| Chunk size | {_cell(reference.summary.configuration.ingest_parameters.chunk_size)} | {_cell(candidate.summary.configuration.ingest_parameters.chunk_size)} |
+| Chunk overlap | {_cell(reference.summary.configuration.ingest_parameters.chunk_overlap)} | {_cell(candidate.summary.configuration.ingest_parameters.chunk_overlap)} |
+| Min chunk tokens | {_cell(reference.summary.configuration.ingest_parameters.min_chunk_tokens)} | {_cell(candidate.summary.configuration.ingest_parameters.min_chunk_tokens)} |
+| Skip patterns | {_cell(str(reference.summary.configuration.ingest_parameters.skip_patterns))} | {_cell(str(candidate.summary.configuration.ingest_parameters.skip_patterns))} |
+| Box pattern | {_cell(reference.summary.configuration.ingest_parameters.box_pattern)} | {_cell(candidate.summary.configuration.ingest_parameters.box_pattern)} |
+"""
+    lines = report_md.splitlines()
+    lines.extend(
+        (
+            "",
+            "## Haystack details",
+            "",
+            "| Setting | Plain Python | Haystack |",
+            "| --- | --- | --- |",
+        )
+    )
+    for label, field in (
+        ("Backend", "backend"),
+        ("Haystack version", "haystack_version"),
+        ("Embeddings SHA-256", "embeddings_sha256"),
+        ("Store SHA-256", "store_sha256"),
+        ("Minimum best score", "min_best_score"),
+    ):
+        lines.append(
+            _table_row(
+                label,
+                getattr(reference.summary.haystack, field, None),
+                getattr(candidate.summary.haystack, field, None),
+            )
+        )
+
+    lines.extend(("", "## Comparison notes", ""))
+    if notes:
+        lines.extend(
+            (
+                "| Setting | Kind | Plain Python | Haystack | Reason |",
+                "| --- | --- | --- | --- | --- |",
+            )
+        )
+        lines.extend(
+            _table_row(note.field, note.kind, note.reference, note.candidate, note.reason)
+            for note in notes
+        )
+    else:
+        lines.append("No comparison notes.")
+    lines.extend(
+        (
+            "",
+            "Warm/cold state and runtime conditions: not recorded.",
+            "Stored latency measures the observed answer attempt, not isolated model throughput.",
+            "A citation hit is not a measure of factual correctness.",
+            "",
+            "## Metrics",
+            "",
+            f"Percentile method: {_cell(comparison.percentile_method)}.",
+            "",
+            "| Metric | Plain Python | Haystack | Absolute difference |",
+            "| --- | --- | --- | --- |",
+        )
+    )
+    for metric in comparison.metrics:
+        difference = metric.absolute_difference
+        if difference is None:
+            delta = "unavailable"
+        elif isinstance(metric.reference, RateMetricResult):
+            delta = f"{difference * 100:.2f} percentage points"
+        else:
+            delta = f"{difference:.2f} s"
+        lines.append(
+            _table_row(
+                metric.name, _metric_cell(metric.reference), _metric_cell(metric.candidate), delta
+            )
+        )
+
+    lines.extend(("", "### Error latencies", ""))
+    for label, latencies in (
+        ("Plain Python", comparison.reference_error_latencies),
+        ("Haystack", comparison.candidate_error_latencies),
+    ):
+        error_times = ", ".join(
+            f"{_cell(qid)}: {seconds:.2f} s" for qid, seconds in latencies.items()
+        )
+        lines.append(f"- {label}: {error_times or 'none'}")
+
+    lines.extend(("", "## Per-question evidence"))
+    reference_by_id = {record.id: record for record in reference.records}
+    candidate_by_id = {record.id: record for record in candidate.records}
+    has_differences = False
+    for metric in comparison.metrics:
+        ids = metric.question_ids_with_different_outcomes
+        if not isinstance(metric.reference, RateMetricResult) or not ids:
+            continue
+        has_differences = True
+        lines.extend(
+            (
+                "",
+                f"### {_cell(metric.name)}",
+                "",
+                "| Question | Field | Plain Python | Haystack |",
+                "| --- | --- | --- | --- |",
+            )
+        )
+        for qid in ids:
+            for field, left, right in zip(
+                ("Retrieved chunks", "Citations", "insufficient_evidence", "error"),
+                _record_cells(reference_by_id[qid]),
+                _record_cells(candidate_by_id[qid]),
+                strict=True,
+            ):
+                lines.append(_table_row(qid, field, left, right))
+            if candidate_trace is not None and qid == candidate_trace[0]:
+                destination = quote(candidate_trace[1], safe="/")
+                lines.append(
+                    f"| {_cell(qid)} | Supporting evidence | — | [Candidate trace]({destination}) |"
+                )
+    if not has_differences:
+        lines.extend(("", "No rate outcomes differ."))
+
+    lines.extend(
+        (
+            "",
+            "## Source scope",
+            "",
+            (
+                "Counts include nonblank physical lines, including comments, in the selected Python "
+                "source files. The CLI, Git history, dependencies, tests and generated files are excluded. "
+                "These counts describe current scoped source sizes, not implementation hours."
+            ),
+            "",
+            "| Source group | Nonblank lines |",
+            "| --- | ---: |",
+        )
+    )
+    lines.extend(
+        _table_row(group, source_line_counts[group])
+        for group in ("plain-python", "haystack", "shared")
+    )
+    command = reproduction_command.replace("\r\n", "\n").replace("\r", "\n")
+    fence = "```"
+    while fence in command:
+        fence += "`"
+    lines.extend(("", "## Reproduction", "", f"{fence}sh", command, fence))
+    return "\n".join(lines) + "\n"

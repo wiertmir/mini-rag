@@ -4,16 +4,16 @@ A plain-Python RAG over IPCC PDFs. The week-1 implementation is the reference
 for the Haystack comparison in week 2. See [evaluation results](eval/evaluation_results.md)
 for measured results and known limitations.
 
-Week 2 design: [component map and migration decisions](docs/haystack-component-map.md)
-and [planned indexing/query pipelines](docs/haystack-pipelines.md). These describe
-the agreed Haystack port, not a completed replacement for the runtime below.
+The Haystack path imports the same cached chunks and vectors and uses Haystack
+for retrieval; application code owns answer rules and evaluation. See the
+[accepted scope](docs/adr/0001-haystack-scope.md), [component map](docs/haystack-component-map.md),
+[pipelines](docs/haystack-pipelines.md) and [saved comparison](eval/reports/week02-comparison.md).
 
 ## How the current system works
 
-These diagrams describe the implemented plain-Python system, not a task order.
-Arrows name the data exchanged. Boxes inside a boundary share a location;
-cylinders are files on disk. Haystack is planned for week 2, not part of this
-runtime yet.
+The diagrams below describe the plain-Python reference. Arrows name the data
+exchanged; cylinders are files on disk. The separate pipeline diagrams describe
+the Haystack path.
 
 ### Components and connections
 

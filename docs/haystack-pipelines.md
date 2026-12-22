@@ -1,29 +1,9 @@
-# Planned Haystack pipelines — Week 2
+# Haystack pipelines — Week 2
 
-These diagrams record the #85 design accepted by Mirek on 2026-11-28.
-**The RAG graphs below are not implemented yet.** The working Day 1 demo only
-normalizes text, counts it and round-trips its graph through YAML.
-The [component map](haystack-component-map.md) names existing code, typed
-boundaries and the native alternatives we are not selecting for the first port.
-
-### Implemented import component (#86)
-
-`IndexLoader` in `src/mini_rag/haystack_pipeline/components.py` now combines
-the planned loader and adapter roles. Since #90 it has no constructor
-parameters: await `run_async(index_dir, chunks_path=None)` to receive
-`{"documents": list[Document], "source_identity": SourceIdentity}`. It also runs inside `Pipeline.run_async()`;
-its synchronous `run()` deliberately raises `NotImplementedError`.
-
-The component delegates validation to `storage.load_index_async`, preserves
-source order, IDs, exact text, vector rows and all Chunk metadata, and serializes
-`source_path` as a string. It performs no network calls or source-file writes.
-The writer, store persistence and CLI remain future steps. Offline coverage in
-`tests/test_haystack_indexing.py` uses tiny files, including repeated text with
-distinct IDs, multi-page chunks and invalid cached artifacts.
-
-**Legend:** dashed boxes are planned custom application adapters; solid component
-boxes are Haystack core; cylinders are files on local disk or an explicitly
-labelled RAM store. No document-embedding API participates in indexing.
+These diagrams show the implemented indexing and query boundaries. See the
+[component map](haystack-component-map.md) and [accepted scope](adr/0001-haystack-scope.md).
+Dashed boxes are application adapters; solid component boxes are Haystack core.
+The indexing import performs no document-embedding API calls.
 
 ## 1. Indexing: import existing chunks and vectors (#86–#90)
 
@@ -70,8 +50,7 @@ store. Verify its identity against the source cache. A changed source follows
 the explicit reject/rebuild policy chosen in #88; rebuilding means importing
 cached vectors, not generating new embeddings. Write a new corpus artifact only
 after complete validation, keeping the previous valid artifact on failure.
-The store path/format remains a #88 decision. The success manifest is specified
-in #89, not a file already produced by this design task.
+The import CLI writes the store and manifest separately from the graph YAML.
 
 ## 2. Query: retrieve, decide, generate and validate (#91–#95)
 
@@ -145,7 +124,7 @@ The participants are responsibilities, not extra required component classes.
 ```mermaid
 sequenceDiagram
     actor Caller
-    participant Query as Planned query wrapper
+    participant Query as Query wrapper
     participant Search as Core embedder and retriever
     participant App as Shared application rules
     participant Model as Answer-model API
@@ -198,8 +177,7 @@ there are no cleaning, splitting or embedding components in this graph.
 
 For N distinct IDs, SKIP writes N then 0 on two unchanged imports; OVERWRITE
 writes N on both runs. Both leave N Documents in the same store. Neither policy
-removes old IDs absent from changed input. Persistence and changed-source
-handling remain a later step, not a feature of this factory.
+removes old IDs absent from changed input. Persistence and changed-source handling belong to the import lifecycle, not this factory.
 
 ## Saved indexing graph (#90)
 

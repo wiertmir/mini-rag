@@ -52,3 +52,18 @@ def build_context(results: list[SearchResult]) -> tuple[str, dict[int, Chunk]]:
 """
 
     return context_str, ref_map
+
+
+def build_user_prompt(question: str, context: str) -> str:
+    user_prompt = f"""
+User question is below (wrapped by tripple ```)
+```
+{question}
+```
+
+Data fragments, your all knowledge base is below (wrapped by tripple ```):
+```
+{context}
+```
+"""
+    return user_prompt

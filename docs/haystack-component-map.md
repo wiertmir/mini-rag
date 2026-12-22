@@ -1,4 +1,85 @@
-# Haystack compatibility boundary
+# Haystack component map and compatibility boundary
+
+### Accepted scope (#99)
+
+The [ADR](adr/0001-haystack-scope.md) keeps PDF ingest and document embeddings
+in application code; the Haystack path imports cached chunks and vectors and
+uses native storage and retrieval components. Application code retains context,
+structured answers, citations, refusal and evaluation. See the
+[implemented flows](haystack-pipelines.md) and [comparison report](../eval/reports/week02-comparison.md).
+
+The rows below map responsibilities, not new classes to implement. Reuse of
+inputs and rules does not imply identical rankings or answer quality.
+
+| Role | Current module / symbol | Treatment | Input → output | State and side effects |
+| --- | --- | --- | --- | --- |
+| Loader | [storage.load_index_async](../src/mini_rag/storage.py), [ingest.process_document](../src/mini_rag/ingest.py) for original PDF ingest | Custom cached-index adapter delegates validation to `load_index_async`, then pairs chunks with matrix rows. No PDF converter on the import path. | `Path` + optional chunks `Path` → `LoadedIndex` → `list[Document]` | Reads JSONL, NPY and both manifests. Holds source identity; no network or source-file writes. |
+| Cleaner | [pdf_parsers.normalize_text](../src/mini_rag/pdf_parsers.py), [chunk.drop_skipped / move_boxes](../src/mini_rag/chunk.py) | Keep existing code for original ingest; bypass on cached import. A core `DocumentCleaner` would be a separate behavior-change experiment. | PDF text / `Block` records → cleaned text / blocks during original ingest | Configured skip/box rules; no execution or text changes during import. |
+| Splitter | [chunk.chunk_blocks / split_section](../src/mini_rag/chunk.py), [ingest.process_document](../src/mini_rag/ingest.py) assigns IDs | Keep section-aware chunking for original ingest; bypass on cached import. A core `DocumentSplitter` is not a drop-in parity replacement. | `Block` records + token settings → `TextChunk` → `list[Chunk]` | Tokenizer, overlap, minimum size and physical page ranges determine chunks. No new IDs or boundaries during import. |
+| Document embedder | [embed.embed_chunks / run_embed_async / normalize_async](../src/mini_rag/embed.py) | Reuse cached rows as `Document.embedding`. Do not put `OpenAIDocumentEmbedder` in the import graph. | Ordered chunks + float32 matrix `(N, D)` → documents with `list[float]` embeddings | Original embed may call the API and write the source index; import does neither. |
+| Writer | [storage.save_index](../src/mini_rag/storage.py) writes the original NumPy index | Core `DocumentWriter` into `InMemoryDocumentStore`. The import CLI defaults to OVERWRITE and persists a store plus manifest. | `list[Document]` → `documents_written: int` | Mutates the in-process store; separate persistence writes only the selected Haystack artifact, never the source index. |
+| Query embedder | [retrieve.retrieve_from_index_async](../src/mini_rag/retrieve.py) calls [embed.embed_texts_async](../src/mini_rag/embed.py) | Core `OpenAITextEmbedder`, injected/replaced by a fixed-vector fake in offline tests. Select model from the imported manifest. | Question `str` → `embedding: list[float]` of dimension `D` | Runtime model/client settings; one query embedding request per question, not document re-embedding. |
+| Retriever | [retrieve.search](../src/mini_rag/retrieve.py), [llm.OpenAIRetriever](../src/mini_rag/llm.py) | Core `InMemoryEmbeddingRetriever`, then an application adapter preserves ordering, metadata and optional score filtering. | Query embedding + store + `top_k` → scored `list[Document]` → `list[SearchResult]` | Reads loaded store. Use cosine mode and `scale_score=False`; normalize ties to score descending, chunk ID ascending. No model calls here. |
+| Prompt builder | [prompts.build_context / SYSTEM_PROMPT](../src/mini_rag/prompts.py) | Custom wrapper reuses `build_context`; keep existing question/system formatting in the shared generator. No generic template substitution. | `list[SearchResult]` → `(str, dict[int, Chunk])` | Per-question numbered context and local reference map; no I/O. |
+| Generator | [llm.OpenAIAnswerGenerator.generate_async](../src/mini_rag/llm.py) | Custom wrapper calls the shared generator and returns `LlmAnswer`. Core `OpenAIChatGenerator` is an alternative to measure later, not the selected first port. | Question + context tuple → `LlmAnswer` | Runtime client/model; answer-model API call and logs. Structured-output failures remain errors. |
+
+### Data that must survive the adapter
+
+For every source row `i`, preserve `Document.id = chunk.chunk_id`,
+`Document.content = chunk.text`, and `Document.embedding = matrix[i]` as a list.
+Keep source order during import, including repeated text with different IDs.
+Preserve all `Chunk` fields needed to reconstruct the validated application
+record: `chunk_id`, `document_id`, `title`, `collection`, `source_path`,
+`source_url`, `page`, `page_end`, `text` and `token_count`. Content may carry text,
+but conversion back must recover it exactly. Store metadata must serialize paths
+in a form the application can reconstruct.
+
+`page` and `page_end` are inclusive, 1-based physical PDF pages. Do not infer them
+from an ID. `LoadedIndex` contains `embeddings_matrix`, ordered `chunks`,
+`ingest_manifest` and `embedding_manifest`. The existing loader checks chunk hash,
+matrix dtype/shape and row count; #88 adds persisted-store source identity,
+including a matrix-file hash.
+
+## What stays in application code
+
+| Responsibility | Existing source to reuse | Required behavior |
+| --- | --- | --- |
+| Schemas | [models.py](../src/mini_rag/models.py): `Chunk`, `SearchResult`, `LlmAnswer`, `Citation`, `Answer` | Haystack `Document` is a transport record, not a replacement for validated application output. |
+| Context and prompt | [prompts.py](../src/mini_rag/prompts.py), [llm.py](../src/mini_rag/llm.py) | Same numbered excerpts, source labels and system/question formatting. |
+| Citation resolution | [ask.resolve_citations / ResolvedCitations](../src/mini_rag/ask.py) | Resolve references through local chunks, preserve page ranges, reject unknown references, retain existing mismatch diagnostics and final `Answer` validation. |
+| Refusal | [ask.ask_async](../src/mini_rag/ask.py), [llm.OpenAIRetriever](../src/mini_rag/llm.py) | Apply optional `min_score` after retrieval. If none remain, return the local refusal without calling the answer model. Query embedding still occurs. Model-reported insufficient evidence still passes through existing resolution/validation. |
+| Evaluation | [evaluation.baseline_evaluation_loop](../src/mini_rag/evaluation.py), [baseline runner](../eval/run_baseline.py), [retrieval smoke](../eval/retrieval_smoke.py) | Keep baseline artifacts and metrics separate from new Haystack results; demonstrate retrieval/answer parity rather than assuming it. |
+
+## Why reuse first
+
+Reuse keeps prompt, structured-output and citation behavior comparable with the
+Week 1 archive. The cost is a few custom wrappers and explicit Document/Chunk
+conversion. Framework-native replacements may remove glue later, but they must
+be separate measured changes: cleaning/splitting can change text and IDs,
+embedders can change vectors, and generators can change prompts or response
+parsing. In 3.5.0, `OpenAIChatGenerator` uses Chat Completions and returns
+`list[ChatMessage]`; the shared generator uses Responses parsing into `LlmAnswer`.
+They are not interchangeable just because both call OpenAI.
+
+Detailed choices not settled by #85 remain with their implementation cards:
+loader I/O placement (#86), duplicate handling (#87), persistence format and
+rebuild policy (#88), and query factory/adapter details (#91–#94).
+
+### Versioned sources for the components
+
+The installed `haystack-ai` 3.5.0 source was inspected for the named interfaces.
+These upstream links pin those claims to the same release:
+
+- [Document and embedding/metadata fields](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/dataclasses/document.py)
+- [InMemoryDocumentStore, including cosine selection](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/document_stores/in_memory/document_store.py)
+- [DocumentWriter and duplicate policy](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/components/writers/document_writer.py)
+- [OpenAITextEmbedder sockets](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/components/embedders/openai_text_embedder.py)
+- [InMemoryEmbeddingRetriever and score scaling](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/components/retrievers/in_memory/embedding_retriever.py)
+- [OpenAIChatGenerator, the unselected native alternative](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/components/generators/chat/openai.py)
+
+The document store does not make corpus persistence part of pipeline YAML.
+Its 3.5.0 class describes the store as ephemeral; #88 uses a separate persisted store with a source manifest. An in-memory successful write
+does not prove a fresh process can retrieve those documents.
 
 ## Selected release
 
@@ -20,7 +101,7 @@ assuming that the rolling documentation describes the pinned version.
 
 | Interface | Contract in 3.5.0 | Versioned source |
 | --- | --- | --- |
-| `Document` | Carries `content`, `meta`, ID, score and optional embedding. Converting our chunk schema is a later step. | [Document](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/dataclasses/document.py) |
+| `Document` | Carries `content`, `meta`, ID, score and optional embedding. The cached-index adapter maps our chunk schema to this record. | [Document](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/dataclasses/document.py) |
 | `@component` | Decorates a component class; `run` parameters define input sockets and `@component.output_types(...)` declares output sockets. `run` returns a dictionary keyed by output name. | [Component](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/core/component/component.py) |
 | `Pipeline.add_component(name, instance)` | Registers an instance under a unique name. | [PipelineBase](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/core/pipeline/base.py) |
 | `Pipeline.connect(sender, receiver)` | Connects socket names such as `first.documents` and `second.documents`; validates component/socket existence and type compatibility. | [PipelineBase](https://github.com/deepset-ai/haystack/blob/v3.5.0/haystack/core/pipeline/base.py) |
@@ -44,3 +125,33 @@ the smoke test does not claim to implement or validate the future adapter.
 CI logs are evidence for installation and the fast gate at their recorded commit.
 They do not prove which commands a person previously typed locally. No narrative
 or screenshots are required from Mirek for results that tests can reproduce.
+
+## Demo serialization boundary (#84)
+
+`components.build_pipeline()` now constructs the existing graph without running
+it: two `TextStats` instances and one `WhitespaceNormalizer`, with the normalized
+text connected to the downstream statistics instance. The original demo calls
+this factory. No corpus conversion or RAG adapter is introduced.
+
+`roundtrip.build_save_run(text, path)` writes YAML through `Pipeline.dump(file)`
+and returns the original run result as sorted JSON. `roundtrip.load_run(text,
+path)` uses `Pipeline.load(file, allowed_modules=["mini_rag.haystack_pipeline.components"],
+unsafe=False)` and returns the loaded graph's result. These file-based APIs wrap
+the same serialization boundary as `dumps`/`loads`; using them is not a contract
+violation. The file stores class paths, empty initialization parameters and the
+socket connection, not runtime text or results. A missing/broken file fails,
+without constructing a replacement graph.
+
+The offline tests cover separate interpreter runs, exact final/intermediate
+values, a factory failure sentinel in load mode, rejection without the module
+allowance, and parsed YAML contents. They also distinguish a successful JSON diff
+from two failed commands producing empty output: each process must exit zero.
+
+The CLI accepts an optional positional text argument, defaulting to the #84
+fixture `"One   two\nthree"`. Both documented commands therefore work without
+supplying text, while callers can still provide their own input. The factory has
+an explicit `Pipeline` return annotation and the save/load help labels match the
+actual modes. No custom serialization hooks are needed by these stateless
+components. The #84 round trip and loading restrictions are covered by offline
+regression tests; this is not a claim about future RAG pipelines or week-level
+acceptance.

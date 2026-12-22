@@ -1,3 +1,4 @@
+import tempfile
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Final, NamedTuple
@@ -12,7 +13,6 @@ from mini_rag.errors import (
     ChunkParseError,
     ChunkValidationError,
     DimensionMismatchError,
-    InconsistentManifestError,
     IndexAndChunksNotSyncError,
     StaleIndexError,
 )
@@ -79,11 +79,18 @@ async def load_embeddings_and_manifest_async(
 
     chunks_path = chunks_path or manifest.chunks_path
     chunks_sha = calculate_file_sha(chunks_path)
-
     if chunks_sha != manifest.chunks_sha256:
-        raise StaleIndexError("Stale index, re-run embed")
+        raise StaleIndexError(
+            "Stale index. Chunks file SHA256 doesn't match value stored in manifest. Re-run embed"
+        )
 
     embeddings_path = index_dir / EMBEDDINGS_FILENAME
+    embeddings_sha = calculate_file_sha(embeddings_path)
+    if embeddings_sha != manifest.embeddings_sha256:
+        raise StaleIndexError(
+            "Stale index. Embeddings numpy's matrix SHA256 doesn't match value stored in manifest. Re-run embed"
+        )
+
     logger.info("Loading normalized embeddings from {}", embeddings_path)
     embeddings: NDArray[np.float32] = np.load(embeddings_path)
 
@@ -98,7 +105,12 @@ async def load_embeddings_and_manifest_async(
     return (embeddings, manifest)
 
 
-def save_index(output_dir: Path, matrix: NDArray[np.float32], manifest: EmbeddingManifest) -> None:
+def save_index(
+    output_dir: Path,
+    matrix: NDArray[np.float32],
+    model: str,
+    chunks_path: Path,
+) -> EmbeddingManifest:
     """Remove the old manifest before rewriting the index; write the new one last."""
     if not isinstance(matrix, np.ndarray):
         raise TypeError(f"Expected a NumPy array, got {type(matrix).__name__}")
@@ -106,24 +118,31 @@ def save_index(output_dir: Path, matrix: NDArray[np.float32], manifest: Embeddin
     if matrix.dtype != np.dtype(np.float32):
         raise TypeError(f"Expected float32 matrix, got {matrix.dtype}")
 
-    if manifest.records != matrix.shape[0]:
-        raise InconsistentManifestError(
-            f"Inconsistent number of rows in manifest ({manifest.records}) and matrix ({matrix.shape[0]})"
-        )
-    if manifest.dimension != matrix.shape[1]:
-        raise InconsistentManifestError(
-            f"Inconsistent number of columns (dimension) in manifest ({manifest.dimension}) and matrix ({matrix.shape[1]})"
-        )
-
     output_dir = portable_path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     embeddings_path = output_dir / EMBEDDINGS_FILENAME
     manifest_path = output_dir / EMBEDDINGS_MANIFEST_FILENAME
     manifest_path.unlink(missing_ok=True)
-    logger.info("Saving embeddings matrix to {}. Size={}", embeddings_path, matrix.shape)
-    np.save(embeddings_path, matrix)
+
+    with tempfile.TemporaryDirectory(prefix=".embeddings-", dir=output_dir) as temp_dir:
+        temp_embeddings_path = Path(temp_dir) / EMBEDDINGS_FILENAME
+        logger.info("Saving embeddings matrix to {}. Size={}", embeddings_path, matrix.shape)
+        np.save(temp_embeddings_path, matrix)
+
+        manifest = EmbeddingManifest(
+            model=model,
+            dimension=matrix.shape[1],
+            records=matrix.shape[0],
+            chunks_path=chunks_path,
+            chunks_sha256=calculate_file_sha(chunks_path),
+            embeddings_sha256=calculate_file_sha(temp_embeddings_path),
+        )
+        temp_embeddings_path.replace(embeddings_path)
+
     logger.info("Saving embeddings manifest to {}", manifest_path)
     manifest_path.write_text(manifest.model_dump_json(indent=2))
+
+    return manifest
 
 
 async def read_chunks_async(path: Path) -> AsyncIterator[Chunk]:

@@ -31,7 +31,7 @@ async def _run_async(argv: Sequence[str] | None = None):
     parser.add_argument(
         "--output-dir",
         type=str,
-        help="Results directory. Default='eval/results/<embedding_model>/<llm_model>'",
+        help="Results directory. Default='eval/results/plain-python/<embedding_model>/<llm_model>'",
     )
     parser.add_argument(
         "--local-ollama",
@@ -81,7 +81,7 @@ async def _run_async(argv: Sequence[str] | None = None):
 
         if output_dir is None:
             output_dir = (
-                Path("eval/results")
+                Path("eval/results/plain-python")
                 / safe_filename(embedding_manifest.model)
                 / safe_filename(llm_model)
             )

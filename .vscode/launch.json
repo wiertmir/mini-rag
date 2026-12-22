@@ -4,7 +4,16 @@
     // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
     "version": "0.2.0",
     "configurations": [
-        
+        {
+            // Used by Test Explorer "Debug Test"; works around the Windows
+            // 'Found duplicate in "env": PATH' error (vscode-python-debugger#261).
+            "name": "Debug tests",
+            "type": "debugpy",
+            "request": "launch",
+            "purpose": ["debug-test"],
+            "console": "integratedTerminal",
+            "justMyCode": false
+        },
         {
             "name": "Ingest module (1 document)",
             "type": "debugpy",

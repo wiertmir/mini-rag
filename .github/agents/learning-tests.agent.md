@@ -17,6 +17,10 @@ callers before editing. Everything published to GitHub must be plain English.
   when explicitly requested by the issue; do not launch paid/live/milestone runs.
 - Do not weaken, delete or skip a failing assertion to get green CI. Test the
   contract, not an implementation detail or exact model wording.
+- Never test `--help` or usage output, even when the issue quotes it exactly.
+  argparse wraps lines differently across Python versions, and the text proves
+  nothing about behavior. Test CLIs by calling them with arguments and checking
+  what they do: values passed on, required flags rejected, errors and exit codes.
 - Prefer tiny real artifacts and fake SDK clients. No external model calls,
   downloads, corpus ingestion or document re-embedding. No new dependencies
   just for a small test. Prose-only changes normally need no new tests.

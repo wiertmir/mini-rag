@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 class ChunkReadError(ValueError):
@@ -82,3 +84,37 @@ class NotInitializedError(Exception):
 
 class OutputAlreadyExists(FileExistsError):
     """Raised when baseline evaluation output already exists."""
+
+
+class InputContentError(ValueError):
+    """Raised when the content of an input file is invalid."""
+
+
+@dataclass(frozen=True)
+class RunMismatchDetail:
+    """One reason why two evaluation runs must not be compared.
+
+    ``None`` means there is no value, for example no matching record.
+    """
+
+    run: str
+    issue: str
+    expected_value: Any
+    actual_value: Any
+
+
+class ComparisonMismatchError(ValueError):
+    """Raised when two evaluation runs must not be compared.
+
+    The message lists every mismatch, one per line, with the field and both values.
+    """
+
+    def __init__(self, details: list[RunMismatchDetail]):
+        self._details = details
+        super().__init__(
+            "Evaluation runs are not comparable:\n"
+            + "\n".join(
+                f"[{d.run}] {d.issue} -> expected: {d.expected_value!r}, got: {d.actual_value!r}"
+                for d in self._details
+            )
+        )

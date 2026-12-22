@@ -1,15 +1,19 @@
 # mini-rag
 
 A plain-Python RAG over IPCC PDFs. The week-1 implementation is the reference
-for the Haystack comparison in week 2. See [evaluation results](evaluation_results.md)
+for the Haystack comparison in week 2. See [evaluation results](eval/evaluation_results.md)
 for measured results and known limitations.
+
+The Haystack path imports the same cached chunks and vectors and uses Haystack
+for retrieval; application code owns answer rules and evaluation. See the
+[accepted scope](docs/adr/0001-haystack-scope.md), [component map](docs/haystack-component-map.md),
+[pipelines](docs/haystack-pipelines.md) and [saved comparison](eval/reports/week02-comparison.md).
 
 ## How the current system works
 
-These diagrams describe the implemented plain-Python system, not a task order.
-Arrows name the data exchanged. Boxes inside a boundary share a location;
-cylinders are files on disk. Haystack is planned for week 2, not part of this
-runtime yet.
+The diagrams below describe the plain-Python reference. Arrows name the data
+exchanged; cylinders are files on disk. The separate pipeline diagrams describe
+the Haystack path.
 
 ### Components and connections
 
@@ -118,7 +122,7 @@ flowchart LR
         SR[("retrieval_smoke.jsonl + retrieval_smoke_summary.json")]
         BR[("baseline.jsonl + baseline_summary.json")]
     end
-    Report["evaluation_results.md: interpretation and limitations"]
+    Report["eval/evaluation_results.md: interpretation and limitations"]
     Q -->|"question IDs, text and expected documents"| Smoke
     Q -->|"same benchmark contract"| Baseline
     Cache -->|"validated index and provenance"| Smoke
@@ -396,6 +400,38 @@ python -m mini_rag.embed \
   --output-dir index/text-embedding-3-small
 ```
 
+### Import the index into the Haystack store
+
+```bash
+python -m mini_rag.haystack_pipeline.index_cli --rebuild
+```
+
+Copies the cached index (`--index-dir`, default `index/text-embedding-3-small`)
+into a Haystack document store. It makes no API calls. The store is saved to
+`--store-path` (default `index/haystack_store.json`). The import manifest is saved
+to `--manifest-path` (default `index/haystack_manifest.json`). It records the
+creation time, schema and Haystack versions, source and store paths, duplicate
+policy, rebuild flag, document counts, and the source identity (hashes, model,
+dimension, and ingest parameters).
+
+The manifest replaces the old source identity file. To switch formats, run once
+with `--rebuild` and remove the old identity file manually if it still exists.
+Keep the cached chunks and vectors; they are reused.
+
+- Without `--rebuild` the saved store is loaded and the import runs again on
+  top of it. If the source index changed since the last import, the command
+  stops and asks for `--rebuild`; both saved files stay unchanged.
+- `--rebuild` starts from an empty store, so documents that are no longer in
+  the source index are dropped.
+- `--duplicate-policy` (`none`, `skip`, `overwrite`, `fail`; default
+  `overwrite`) decides what happens to a document whose ID is already in the
+  store. With `skip`, a repeated import writes 0 documents.
+- `--chunks` replaces the chunks file named in the index manifest.
+
+Settings can also come from a `[haystack_index]` table in `config.toml`;
+command-line flags win over it. Import and file errors appear in red on stderr
+and exit with status 1; wrong arguments exit with status 2.
+
 ### Search the documents
 
 ```bash
@@ -482,7 +518,7 @@ input/prompt fingerprints, counts, and latency statistics.
 python eval/run_baseline.py --questions data/questions.jsonl \
   --index-dir index/text-embedding-3-small \
   --model gpt-5.4-mini \
-  --output-dir eval/results/text-embedding-3-small/gpt-5.4-mini/runs/first-run
+  --output-dir eval/results/plain-python/text-embedding-3-small/gpt-5.4-mini/runs/first-run
 ```
 
 This is a paid live run with the default OpenAI client: 30 answer attempts plus
@@ -490,7 +526,7 @@ query embeddings; do not rerun it merely to inspect the committed results.
 Use a **new output directory** for each experiment; `runs/first-run` above
 must not already contain either baseline file. Both artifacts are created in
 that directory. The committed reference remains at
-`eval/results/text-embedding-3-small/gpt-5.4-mini/baseline.jsonl` and
+`eval/results/plain-python/text-embedding-3-small/gpt-5.4-mini/baseline.jsonl` and
 `baseline_summary.json`; do not overwrite it to check installation.
 The CLI uses `--output-dir`, not `--output`.
 
@@ -505,7 +541,7 @@ The current saved OpenAI run in PR #74 matches the current dataset, prompt and
 local chunk fingerprints. Its 72 citation document/page ranges match the local
 chunks. This is a new run, not a retroactive correction of the historical PR #72
 artifact. Seven answer runs (210 records) are analyzed in
-[evaluation_results.md](evaluation_results.md), including metric limitations,
+[evaluation_results.md](eval/evaluation_results.md), including metric limitations,
 local-model trade-offs, source checks and follow-up issues.
 
 **Review status:** approved after re-review of `4b0ffdd`. Both output files are
@@ -770,7 +806,7 @@ The implicit boolean flag also follows normal configuration precedence via
 ### Portable paths (Linux and Windows)
 
 Filesystem names replace `:` with `_`, for example `index/qwen3-embedding_4b`
-and `eval/results/qwen3-embedding_4b/gemma4_12b-q8-8k`. Model identifiers sent
+and `eval/results/plain-python/qwen3-embedding_4b/gemma4_12b-q8-8k`. Model identifiers sent
 to Ollama stay unchanged (`qwen3-embedding:4b`, `gemma4:12b-q8-8k`).
 Python entry points normalize path components, including explicit output paths;
 other Windows-invalid characters and reserved device names are handled too.
@@ -784,7 +820,9 @@ To save a new local measurement without overwriting the committed baseline:
 python eval/run_baseline.py --questions data/questions.jsonl --index-dir=index/qwen3-embedding:4b --local-ollama --model=gemma4:12b-q8-8k --output-dir=eval/results/local-new-run
 ```
 
-Without `--output-dir`, the default portable model directory is used. If results
+Without `--output-dir`, new answer runs use
+`eval/results/plain-python/<embedding_model>/<llm_model>/`.
+Historical Qwen runs remain under `eval/results/qwen3-embedding_*/`. If results
 already exist there, the command refuses to overwrite them unless given `--force`.
 
 ## Learning workflow and week-1 archive

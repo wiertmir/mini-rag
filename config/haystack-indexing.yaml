@@ -1,0 +1,25 @@
+components:
+  doc_writer:
+    init_parameters:
+      document_store:
+        init_parameters:
+          bm25_algorithm: BM25L
+          bm25_parameters: {}
+          bm25_tokenization_regex: '[^\W\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff\u3130-\u318f\uac00-\ud7af\u3041-\u3096\u30a1-\u30fa\u30fc\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uffa0-\uffdc]+|[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff\u3130-\u318f\uac00-\ud7af\u3041-\u3096\u30a1-\u30fa\u30fc\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f\uffa0-\uffdc]'
+          embedding_similarity_function: cosine
+          index: mini-rag-indexing
+          return_embedding: true
+          shared: false
+          strict_datetime_comparison: false
+        type: haystack.document_stores.in_memory.document_store.InMemoryDocumentStore
+      policy: OVERWRITE
+    type: haystack.components.writers.document_writer.DocumentWriter
+  vector_loader:
+    init_parameters: {}
+    type: mini_rag.haystack_pipeline.components.IndexLoader
+connection_type_validation: true
+connections:
+- receiver: doc_writer.documents
+  sender: vector_loader.documents
+max_runs_per_component: 100
+metadata: {}

@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -156,6 +156,10 @@ class EmbeddingManifest(BaseModel):
         pattern=r"^[0-9a-fA-F]{64}$",
         description="Detects a stale index after re-ingest",
     )
+    embeddings_sha256: str = Field(
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="Detects a stale index after re-ingest",
+    )
     created_at: AwareDatetime = Field(
         default_factory=lambda: datetime.now().astimezone(),
         description="Creation time with zone offset",
@@ -273,6 +277,25 @@ class Answer(BaseModel):
 
 
 class AnswerEvaluationRecord(BaseModel):
+    """Result of answering one evaluation question.
+
+    Pydantic model based. Written as one JSON line per question to
+    ``baseline.jsonl`` by the answer evaluation run, and read back with
+    ``model_validate_json`` when results are checked or compared.
+
+    It copies the question data (id, type, text, reference answer and expected
+    documents) and adds the outcome:
+
+    - Success: the ``Answer`` fields are filled in, together with
+      ``cites_expected_document`` (``None`` for unanswerable questions).
+      ``error`` is ``None``.
+    - Failure: the ``Answer`` fields and ``cites_expected_document`` are
+      ``None``. ``error`` holds the reason, such as ``"invalid_citation"`` or
+      the exception class name.
+
+    ``latency_s`` is always recorded.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(description="Question id")
@@ -345,9 +368,38 @@ class AnswerEvaluationLatency(BaseModel):
     max: float = Field(ge=0)
 
 
+class HaystackEvaluationDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["haystack"]
+    haystack_version: str
+    embeddings_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    store_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    min_best_score: float | None
+
+
 class AnswerEvaluationSummary(BaseModel):
+    """Summary of one answer evaluation run.
+
+    Pydantic model based. Written as ``baseline_summary.json`` next to
+    ``baseline.jsonl`` at the end of the answer evaluation run, and read back
+    with ``model_validate_json`` when results are checked or compared.
+
+    It contains:
+
+    - ``configuration``: models, ``top_k``, SHA-256 hashes of the chunks,
+      dataset and prompt, ingest parameters, timestamp and concurrency.
+    - ``counts``: totals over all records (records, errors, refusals, invalid
+      citations, answerable questions and answerable questions that cite an
+      expected document).
+    - ``latency_s``: mean and max latency over all records, including failures.
+    - ``haystack``: Haystack backend details. ``None`` for the baseline
+      backend, and then left out of the JSON file.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     configuration: AnswerEvaluationConfiguration
     counts: AnswerEvaluationCounts
     latency_s: AnswerEvaluationLatency
+    haystack: HaystackEvaluationDetails | None = None

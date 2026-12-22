@@ -192,13 +192,8 @@ async def run_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
     save_index(
         index_dir,
         np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
-        EmbeddingManifest(
-            model="fake-model",
-            dimension=2,
-            records=2,
-            chunks_path=chunks_path,
-            chunks_sha256=calculate_file_sha(chunks_path),
-        ),
+        "fake-model",
+        chunks_path,
     )
 
     questions = [
@@ -352,6 +347,18 @@ def test_committed_embedding_results_match_summary(model_dir: str) -> None:
 # --- Answer baseline (#19): offline contract/regression checks ---------------
 
 
+def test_shared_evaluator_haystack_metadata_is_keyword_only() -> None:
+    from inspect import signature
+
+    from mini_rag.evaluation import evaluate_answers_async
+
+    sig = signature(evaluate_answers_async)
+    required_args = (None, None, None, None, False)
+    sig.bind(*required_args, haystack=None)
+    with pytest.raises(TypeError):
+        sig.bind(*required_args, None)
+
+
 def baseline_dependencies() -> tuple[Any, Any]:
     parameters = IngestManifestParameters(
         tokenizer="test",
@@ -369,6 +376,7 @@ def baseline_dependencies() -> tuple[Any, Any]:
             records=2,
             chunks_path=Path("unused"),
             chunks_sha256="a" * 64,
+            embeddings_sha256="b" * 64,
         ),
         ingest_manifest=SimpleNamespace(parameters=parameters),
     )
@@ -450,6 +458,58 @@ async def test_baseline_continues_after_error_and_stores_exception_class_name(
     assert records[1]["error"] == type(error).__name__
 
 
+@pytest.mark.parametrize(
+    "preexisting_output", [False, True], ids=["new-output", "forced-overwrite"]
+)
+async def test_baseline_rejects_duplicate_id_before_answering_or_changing_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preexisting_output: bool,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from mini_rag import evaluation
+
+    questions_path = tmp_path / "questions.jsonl"
+    questions_path.write_text(
+        "".join(
+            json.dumps(question_dict(id=question_id)) + "\n"
+            for question_id in ("Q01", "Q02", "Q01")
+        ),
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "results"
+    trace_path = output_dir / "trace.json"
+    original_files = {
+        "baseline.jsonl": b"old records\n",
+        "baseline_summary.json": b"old summary\n",
+        "trace.json": b"old trace\n",
+    }
+    if preexisting_output:
+        output_dir.mkdir()
+        for name, content in original_files.items():
+            (output_dir / name).write_bytes(content)
+
+    ask = AsyncMock(return_value=baseline_answer())
+    monkeypatch.setattr(evaluation, "ask_async", ask)
+
+    with pytest.raises(ValueError, match="Q01"):
+        await evaluation.baseline_evaluation_loop(
+            questions_path,
+            output_dir,
+            *baseline_dependencies(),
+            2,
+            preexisting_output,
+        )
+
+    ask.assert_not_awaited()
+    if preexisting_output:
+        assert {path.name: path.read_bytes() for path in output_dir.iterdir()} == original_files
+        assert trace_path.read_bytes() == original_files["trace.json"]
+    else:
+        assert not output_dir.exists()
+
+
 async def test_baseline_summary_counts_hits_refusals_errors_and_all_latencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -501,6 +561,8 @@ async def test_baseline_summary_counts_hits_refusals_errors_and_all_latencies(
         == baseline_dependencies()[0].ingest_manifest.parameters.model_dump()
     )
     assert config["concurrency"] == 1
+    assert "haystack" not in summary
+    assert config["ingest_parameters"]["box_pattern"] is None
     assert summary["latency_s"]["mean"] == pytest.approx(sum(r["latency_s"] for r in records) / 6)
     assert summary["latency_s"]["max"] == max(r["latency_s"] for r in records)
     AnswerEvaluationSummary.model_validate(summary)
@@ -540,7 +602,9 @@ async def test_baseline_preserves_existing_reference_without_explicit_overwrite(
     "relative",
     [
         str(path.relative_to(REPO_ROOT))
-        for path in sorted((REPO_ROOT / "eval/results").glob("*/*/baseline_summary.json"))
+        # Include historical runs and the new plain-Python layout, not Haystack.
+        for root in (REPO_ROOT / "eval/results", REPO_ROOT / "eval/results/plain-python")
+        for path in sorted(root.glob("*/*/baseline_summary.json"))
     ],
 )
 @pytest.mark.parametrize("checkout_newline", [b"\n", b"\r\n"], ids=["LF", "CRLF"])

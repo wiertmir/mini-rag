@@ -8,7 +8,7 @@ from openai import AsyncOpenAI
 from mini_rag.config import RetrieveConfig
 from mini_rag.errors import MissingParsedOutputError, NotInitializedError
 from mini_rag.models import Chunk, EmbeddingManifest, IngestManifest, LlmAnswer, SearchResult
-from mini_rag.prompts import SYSTEM_PROMPT
+from mini_rag.prompts import SYSTEM_PROMPT, build_user_prompt
 from mini_rag.retrieve import retrieve_from_index_async
 from mini_rag.storage import load_index_async
 
@@ -78,17 +78,7 @@ class OpenAIAnswerGenerator:
     ) -> LlmAnswer:
         logger.info("Quering AI model '{}'", self.model_name)
 
-        user_content = f"""
-User question is below (wrapped by tripple ```)
-```
-{question}
-```
-
-Data fragments, your all knowledge base is below (wrapped by tripple ```):
-```
-{context[0]}
-```
-"""
+        user_content = build_user_prompt(question, context[0])
 
         start_time = perf_counter()
         response = await self._client.responses.parse(

@@ -1280,7 +1280,7 @@ def test_compare_cli_refuses_existing_report_without_force(
     ("fault", "diagnostic"),
     [
         ("chunks hash", "Chunks SHA-256 mismatch"),
-        ("questions hash", "dataset_sha256"),
+        ("questions hash", "dataset SHA256 in the summary differs"),
         ("unknown chunk", "Unknown chunk ID"),
         ("duplicate chunk", "duplicate chunk ID"),
     ],
